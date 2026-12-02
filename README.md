@@ -36,7 +36,14 @@ WIF_PROVIDER="locations/global/workforcePools/example-workforce-pool/providers/p
 # 2. Optional Pattern B WIF + gcloud ADC .zip
 INCLUDE_WIF_ADC=1 GCP_QUOTA_PROJECT="example-gcp-project" ./scripts/build-bundle.sh
 
-# 3. Optional Red Hat RPM instead of .zip
+# 3. Universal browser-redirect WIF ADC bootstrap script (auto-installs gcloud & agy locally if missing)
+./scripts/agy-wif-adc.sh \
+  --pool-id example-workforce-pool \
+  --provider-id example-okta-provider \
+  --project example-gcp-project \
+  --agy-dir ~/.local/bin
+
+# 4. Optional Red Hat RPM instead of .zip
 WIF_PROVIDER="locations/global/workforcePools/example-workforce-pool/providers/ping-sso" \
   ./scripts/build-rpm.sh
 ```
@@ -52,6 +59,7 @@ antigravity-enterprise-deploy/
 │   ├── wif-authentication.md                   # Ping Identity (PingFederate/PingOne) & Okta WIF guide
 │   └── rhel-rpm-packaging.md                   # Optional Red Hat DNF/RPM packaging guide
 ├── scripts/
+│   ├── agy-wif-adc.sh                          # Universal browser-redirect WIF ADC launcher (auto-installs gcloud & agy)
 │   ├── build-bundle.sh                         # Default exporter: portable .zip (agy + JSONs + install.sh)
 │   └── build-rpm.sh                            # Optional exporter: native Red Hat .rpm (rpmbuild)
 └── assets/
