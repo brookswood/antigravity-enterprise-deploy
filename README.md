@@ -36,14 +36,20 @@ WIF_PROVIDER="locations/global/workforcePools/example-workforce-pool/providers/p
 # 2. Optional Pattern B WIF + gcloud ADC .zip
 INCLUDE_WIF_ADC=1 GCP_QUOTA_PROJECT="example-gcp-project" ./scripts/build-bundle.sh
 
-# 3. Universal browser-redirect WIF ADC bootstrap script (auto-installs gcloud & agy locally if missing)
+# 3. Universal zero-sudo, zero-gcloud native WIF launcher (binds Gemini Enterprise subscription automatically)
+./scripts/agy-wif.sh \
+  --pool-id example-workforce-pool \
+  --provider-id example-okta-provider \
+  --gui   # or omit --gui for CLI
+
+# 4. Optional PayGo gcloud ADC bootstrap script (auto-installs gcloud & agy locally if missing)
 ./scripts/agy-wif-adc.sh \
   --pool-id example-workforce-pool \
   --provider-id example-okta-provider \
   --project example-gcp-project \
   --agy-dir ~/.local/bin
 
-# 4. Optional Red Hat RPM instead of .zip
+# 5. Optional Red Hat RPM instead of .zip
 WIF_PROVIDER="locations/global/workforcePools/example-workforce-pool/providers/ping-sso" \
   ./scripts/build-rpm.sh
 ```
@@ -59,7 +65,8 @@ antigravity-enterprise-deploy/
 │   ├── wif-authentication.md                   # Ping Identity (PingFederate/PingOne) & Okta WIF guide
 │   └── rhel-rpm-packaging.md                   # Optional Red Hat DNF/RPM packaging guide
 ├── scripts/
-│   ├── agy-wif-adc.sh                          # Universal browser-redirect WIF ADC launcher (auto-installs gcloud & agy)
+│   ├── agy-wif.sh                              # Universal zero-sudo, zero-gcloud native WIF launcher (GE subscription, GUI + CLI)
+│   ├── agy-wif-adc.sh                          # Optional PayGo gcloud ADC launcher (auto-installs gcloud & agy)
 │   ├── build-bundle.sh                         # Default exporter: portable .zip (agy + JSONs + install.sh)
 │   └── build-rpm.sh                            # Optional exporter: native Red Hat .rpm (rpmbuild)
 └── assets/
