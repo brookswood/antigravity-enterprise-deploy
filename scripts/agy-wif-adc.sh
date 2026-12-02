@@ -29,16 +29,17 @@ log_warn()    { echo -e "${YELLOW}[WARN]${NC} $*"; }
 log_error()   { echo -e "${RED}[ERROR]${NC} $*" >&2; }
 
 # --- Configuration Defaults (override via flags or env vars) ---
-SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 LOGIN_CONFIG="${LOGIN_CONFIG:-$HOME/.config/gcloud/wif-login-config.json}"
 WORKFORCE_POOL_ID="${WORKFORCE_POOL_ID:-}"
 WORKFORCE_PROVIDER_ID="${WORKFORCE_PROVIDER_ID:-}"
 PROJECT_ID="${PROJECT_ID:-}"
 AGY_DIR="${AGY_DIR:-$HOME/.local/bin}"
 GCLOUD_DIR="${GCLOUD_DIR:-$HOME/google-cloud-sdk}"
+GUI_BIN="${GUI_BIN:-antigravity}"
 AGY_CLI_DISABLE_AUTO_UPDATE="${AGY_CLI_DISABLE_AUTO_UPDATE:-true}"
 SKIP_LOGIN=false
 AUTH_ONLY=false
+LAUNCH_GUI=false
 AGY_ARGS=()
 
 show_help() {
@@ -47,22 +48,24 @@ Usage: $0 [options] [-- <agy_args>...]
 
 Universal browser-redirect Workforce Identity Federation (WIF) ADC login and
 launcher for Google Antigravity on Linux. Auto-installs gcloud and agy locally
-(zero sudo) if missing.
+(zero sudo) if missing. Safe to run via 'curl -fsSL <url> | bash -s -- ...'.
 
 Options:
   --pool-id <ID>         Workforce Identity Pool ID (required unless in env/config)
   --provider-id <ID>     Workforce Identity Provider ID (required unless in env/config)
   --project <PROJECT_ID> Target Google Cloud Project ID (required unless in env/gcloud)
   --login-config <FILE>  Path to WIF login config JSON (default: $LOGIN_CONFIG)
-  --agy-dir <DIR>        Custom directory for agy binary (default: $AGY_DIR)
+  --agy-dir <DIR>        Custom directory for agy CLI binary (default: $AGY_DIR)
   --gcloud-dir <DIR>     Custom directory to install gcloud if missing (default: $GCLOUD_DIR)
+  --gui                  Launch the Antigravity Desktop GUI (--disable-updates) instead of CLI
+  --gui-bin <PATH>       Path/name of Antigravity GUI binary (default: $GUI_BIN)
   --skip-login           Skip gcloud browser login if ADC already exists
   --auth-only            Authenticate and configure ADC/settings without launching agy
   -h, --help             Show this help message
 
 Environment Variables:
   WORKFORCE_POOL_ID, WORKFORCE_PROVIDER_ID, PROJECT_ID, LOGIN_CONFIG,
-  AGY_DIR, GCLOUD_DIR, AGY_CLI_DISABLE_AUTO_UPDATE (default: true)
+  AGY_DIR, GCLOUD_DIR, GUI_BIN, AGY_CLI_DISABLE_AUTO_UPDATE (default: true)
 EOF
 }
 
@@ -75,6 +78,8 @@ parse_args() {
       --login-config)  LOGIN_CONFIG="$2"; shift 2 ;;
       --agy-dir)       AGY_DIR="$2"; shift 2 ;;
       --gcloud-dir)    GCLOUD_DIR="$2"; shift 2 ;;
+      --gui)           LAUNCH_GUI=true; shift ;;
+      --gui-bin)       GUI_BIN="$2"; LAUNCH_GUI=true; shift 2 ;;
       --skip-login)    SKIP_LOGIN=true; shift ;;
       --auth-only)     AUTH_ONLY=true; shift ;;
       -h|--help)       show_help; exit 0 ;;
@@ -290,6 +295,26 @@ launch_agy() {
   if [[ "$AUTH_ONLY" == "true" ]]; then
     log_success "Authentication and configuration complete (--auth-only)."
     return 0
+  fi
+
+  if [[ "$LAUNCH_GUI" == "true" ]]; then
+    local gui_cmd=""
+    if [[ -x "$GUI_BIN" ]]; then
+      gui_cmd="$GUI_BIN"
+    elif command -v "$GUI_BIN" &>/dev/null; then
+      gui_cmd="$(command -v "$GUI_BIN")"
+    elif [[ -x "$HOME/antigravity/antigravity" ]]; then
+      gui_cmd="$HOME/antigravity/antigravity"
+    else
+      log_error "Antigravity GUI binary '$GUI_BIN' not found. Pass --gui-bin /path/to/antigravity."
+      exit 1
+    fi
+    log_info "Step 4: Launching Antigravity GUI ($gui_cmd --disable-updates)..."
+    if [[ ${#AGY_ARGS[@]} -gt 0 ]]; then
+      exec "$gui_cmd" --disable-updates "${AGY_ARGS[@]}"
+    else
+      exec "$gui_cmd" --disable-updates
+    fi
   fi
 
   export PATH="$AGY_DIR:$HOME/.local/bin:$PATH"
