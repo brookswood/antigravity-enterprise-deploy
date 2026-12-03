@@ -498,8 +498,9 @@ cat << 'EOF_HEADER' > "$BUNDLE_ROOT/agy.sh"
 #     automatically.
 #   - ZERO external downloads occur during install; the ONLY external traffic
 #     is Workforce Identity Federation (Okta / Ping) browser authentication.
-#   - Creates symlinks in ~/.local/bin/{agy,antigravity,gcloud} pointing into
-#     SHARED_PATH and writes ONLY per-user config files locally under $HOME.
+#   - Starts IMMEDIATELY by creating symlinks in ~/.local/bin/{agy,antigravity,gcloud}
+#     pointing into SHARED_PATH (so users need zero pre-installed gcloud/agy/python),
+#     then writes ONLY per-user config files locally under $HOME.
 #   - Updates bash, zsh, and tcsh/csh profiles automatically.
 #
 set -euo pipefail
@@ -538,12 +539,13 @@ Options:
   --bin-dir <DIR>        Local symlink directory (default: $BIN_DIR)
   --project <PROJECT_ID> Override target GCP Project ID (default: ${DEFAULT_PROJECT_ID:-<prompt>})
   --both                 Install both CLI and Desktop GUI symlinks (skip prompt)
-  --gui-only             Install Desktop GUI symlink only (skip prompt)
+  --gui-only             Install Desktop GUI symlink only (default; skip prompt)
   --cli-only             Install CLI symlink only (skip prompt)
   --skip-login           Install symlinks and local configs only (skip browser login)
   --force-config         Overwrite existing user settings.json / config.json
-  --gui                  Launch Antigravity Desktop GUI after setup
+  --gui                  Launch Antigravity Desktop GUI after setup (default)
   --cli                  Launch Antigravity CLI (agy) after setup
+  --no-launch            Do not auto-launch Antigravity after setup
   --system-mdm           (Requires sudo) Also install /etc/antigravity/admin_settings.json
   -h, --help             Show this help message
 EOF
@@ -561,6 +563,7 @@ while [[ $# -gt 0 ]]; do
     --force-config|--force) FORCE_CONFIG="1"; shift ;;
     --gui)          LAUNCH_MODE="gui"; shift ;;
     --cli)          LAUNCH_MODE="cli"; shift ;;
+    --no-launch)    LAUNCH_MODE="none"; shift ;;
     --system-mdm)   SYSTEM_MDM="1"; shift ;;
     -h|--help)      show_help; exit 0 ;;
     --)             shift; APP_ARGS+=("$@"); break ;;
@@ -568,26 +571,116 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Support unzipping either directly into SHARED_DIR or into SHARED_DIR/<bundle-subdir>
-if [ ! -d "$SHARED_DIR/configs" ] && [ -d "$SCRIPT_DIR/configs" ]; then
-  CFG_SOURCE_DIR="$SCRIPT_DIR/configs"
-else
-  CFG_SOURCE_DIR="$SHARED_DIR/configs"
+# Auto-resolve actual shared binary root (handles flat unzip OR nested bundle subdir OR running from SHARED_DIR)
+has_bundle_bins() {
+  local d="$1"
+  [ -x "$d/google-cloud-sdk/bin/gcloud" ] || [ -x "$d/bin/agy" ] || [ -x "$d/bin/antigravity" ]
+}
+
+if ! has_bundle_bins "$SHARED_DIR"; then
+  if has_bundle_bins "$SCRIPT_DIR"; then
+    SHARED_DIR="$SCRIPT_DIR"
+  else
+    nested="$(find "$SHARED_DIR" -maxdepth 2 -type d -name 'antigravity-enterprise-bundle-*' 2>/dev/null | head -n 1 || true)"
+    if [ -n "$nested" ] && has_bundle_bins "$nested"; then
+      SHARED_DIR="$nested"
+    fi
+  fi
 fi
 
-if [ ! -d "$SHARED_DIR" ]; then
-  echo "[ERROR] Global shared folder not found: $SHARED_DIR" >&2
-  echo "        Unzip the bundle into $SHARED_DIR first, or pass --shared-path <DIR>." >&2
+if [ ! -d "$SHARED_DIR" ] || ! has_bundle_bins "$SHARED_DIR"; then
+  echo "[ERROR] Shared binaries not found under $SHARED_DIR (checked bin/ and google-cloud-sdk/bin/)." >&2
+  echo "        Unzip the bundle into $DEFAULT_SHARED_PATH first, or pass --shared-path <DIR>." >&2
   exit 1
 fi
 
-resolve_python() {
-  if command -v python3 >/dev/null 2>&1; then
-    command -v python3
-  elif [ -x "$SHARED_DIR/google-cloud-sdk/platform/bundledpythonunix/bin/python3" ]; then
-    echo "$SHARED_DIR/google-cloud-sdk/platform/bundledpythonunix/bin/python3"
+CFG_SOURCE_DIR="$SHARED_DIR/configs"
+if [ ! -d "$CFG_SOURCE_DIR" ] && [ -d "$SCRIPT_DIR/configs" ]; then
+  CFG_SOURCE_DIR="$SCRIPT_DIR/configs"
+fi
+
+# 1. START IMMEDIATELY WITH SYMLINKS TO SHARED BINARIES (gcloud, CLI, GUI)
+HAS_CLI="0"
+HAS_GUI="0"
+HAS_GCLOUD="0"
+[ -x "$SHARED_DIR/bin/agy" ] && HAS_CLI="1"
+[ -x "$SHARED_DIR/bin/antigravity" ] && HAS_GUI="1"
+[ -x "$SHARED_DIR/google-cloud-sdk/bin/gcloud" ] && HAS_GCLOUD="1"
+
+if [ "$SYSTEM_MDM" = "1" ]; then
+  if [ "$(id -u)" -ne 0 ]; then
+    echo "[ERROR] --system-mdm requires root (run: sudo $0 --system-mdm)." >&2
+    exit 1
+  fi
+  if [ ! -f "$CFG_SOURCE_DIR/admin_settings.json" ]; then
+    echo "[ERROR] $CFG_SOURCE_DIR/admin_settings.json is not in this bundle." >&2
+    exit 1
+  fi
+  mkdir -p -m 0755 /etc/antigravity
+  install -m 0644 "$CFG_SOURCE_DIR/admin_settings.json" /etc/antigravity/admin_settings.json
+  echo "[SUCCESS] Installed /etc/antigravity/admin_settings.json"
+  exit 0
+fi
+
+mkdir -p "$BIN_DIR"
+
+# Always symlink shared gcloud FIRST so everything downstream uses the remote shared gcloud (and its bundled Python)
+if [ "$HAS_GCLOUD" = "1" ]; then
+  ln -sfn "$SHARED_DIR/google-cloud-sdk/bin/gcloud" "$BIN_DIR/gcloud"
+  echo "[INFO] Symlinked gcloud: $BIN_DIR/gcloud -> $SHARED_DIR/google-cloud-sdk/bin/gcloud"
+else
+  echo "[WARN] Bundled gcloud not found at $SHARED_DIR/google-cloud-sdk/bin/gcloud; falling back to system PATH."
+fi
+
+export PATH="$BIN_DIR:$SHARED_DIR/google-cloud-sdk/bin:$PATH"
+export AGY_CLI_DISABLE_AUTO_UPDATE="true"
+
+# Interactive prompt for Desktop GUI (default), Both, or CLI only when both are bundled
+if [ -z "$INSTALL_COMPONENTS" ]; then
+  if [ "$HAS_CLI" = "1" ] && [ "$HAS_GUI" = "1" ] && [ -t 0 ]; then
+    echo ""
+    echo "What would you like to install?"
+    echo "  1) Desktop GUI (antigravity) [default]"
+    echo "  2) Both Desktop GUI (antigravity) and CLI (agy)"
+    echo "  3) CLI only (agy)"
+    read -rp "Choose [1-3] (default: 1): " choice
+    case "${choice:-1}" in
+      1|gui|GUI)   INSTALL_COMPONENTS="gui" ;;
+      2|both|BOTH) INSTALL_COMPONENTS="both" ;;
+      3|cli|CLI)   INSTALL_COMPONENTS="cli" ;;
+      *)           echo "[WARN] Unrecognized choice '$choice'; defaulting to Desktop GUI."; INSTALL_COMPONENTS="gui" ;;
+    esac
+  elif [ "$HAS_GUI" = "1" ]; then
+    INSTALL_COMPONENTS="gui"
   else
-    echo "[ERROR] python3 not found (checked PATH and shared gcloud bundled Python)." >&2
+    INSTALL_COMPONENTS="both"
+  fi
+fi
+
+INSTALL_CLI="0"
+INSTALL_GUI="0"
+case "$INSTALL_COMPONENTS" in
+  both) INSTALL_CLI="$HAS_CLI"; INSTALL_GUI="$HAS_GUI" ;;
+  gui)  INSTALL_GUI="$HAS_GUI" ;;
+  cli)  INSTALL_CLI="$HAS_CLI" ;;
+esac
+
+if [ "$INSTALL_CLI" = "1" ]; then
+  ln -sfn "$SHARED_DIR/bin/agy" "$BIN_DIR/agy"
+  echo "[INFO] Symlinked CLI:    $BIN_DIR/agy -> $SHARED_DIR/bin/agy"
+fi
+if [ "$INSTALL_GUI" = "1" ]; then
+  ln -sfn "$SHARED_DIR/bin/antigravity" "$BIN_DIR/antigravity"
+  echo "[INFO] Symlinked GUI:    $BIN_DIR/antigravity -> $SHARED_DIR/bin/antigravity"
+fi
+
+resolve_python() {
+  if [ -x "$SHARED_DIR/google-cloud-sdk/platform/bundledpythonunix/bin/python3" ]; then
+    echo "$SHARED_DIR/google-cloud-sdk/platform/bundledpythonunix/bin/python3"
+  elif command -v python3 >/dev/null 2>&1; then
+    command -v python3
+  else
+    echo "[ERROR] python3 not found (checked shared gcloud bundled Python and PATH)." >&2
     exit 1
   fi
 }
@@ -615,70 +708,7 @@ seed_if_absent() {
   fi
 }
 
-if [ "$SYSTEM_MDM" = "1" ]; then
-  if [ "$(id -u)" -ne 0 ]; then
-    echo "[ERROR] --system-mdm requires root (run: sudo $0 --system-mdm)." >&2
-    exit 1
-  fi
-  if [ ! -f "$CFG_SOURCE_DIR/admin_settings.json" ]; then
-    echo "[ERROR] $CFG_SOURCE_DIR/admin_settings.json is not in this bundle." >&2
-    exit 1
-  fi
-  mkdir -p -m 0755 /etc/antigravity
-  install -m 0644 "$CFG_SOURCE_DIR/admin_settings.json" /etc/antigravity/admin_settings.json
-  echo "[SUCCESS] Installed /etc/antigravity/admin_settings.json"
-  exit 0
-fi
-
-# 1. Interactive prompt for GUI, CLI, or Both when both are bundled
-HAS_CLI="0"
-HAS_GUI="0"
-[ -x "$SHARED_DIR/bin/agy" ] && HAS_CLI="1"
-[ -x "$SHARED_DIR/bin/antigravity" ] && HAS_GUI="1"
-
-if [ -z "$INSTALL_COMPONENTS" ]; then
-  if [ "$HAS_CLI" = "1" ] && [ "$HAS_GUI" = "1" ] && [ -t 0 ]; then
-    echo ""
-    echo "What would you like to install?"
-    echo "  1) Both CLI (agy) and Desktop GUI (antigravity) [default]"
-    echo "  2) Desktop GUI only (antigravity)"
-    echo "  3) CLI only (agy)"
-    read -rp "Choose [1-3] (default: 1): " choice
-    case "${choice:-1}" in
-      1|both|BOTH) INSTALL_COMPONENTS="both" ;;
-      2|gui|GUI)   INSTALL_COMPONENTS="gui" ;;
-      3|cli|CLI)   INSTALL_COMPONENTS="cli" ;;
-      *)           echo "[WARN] Unrecognized choice '$choice'; defaulting to Both."; INSTALL_COMPONENTS="both" ;;
-    esac
-  else
-    INSTALL_COMPONENTS="both"
-  fi
-fi
-
-INSTALL_CLI="0"
-INSTALL_GUI="0"
-case "$INSTALL_COMPONENTS" in
-  both) INSTALL_CLI="$HAS_CLI"; INSTALL_GUI="$HAS_GUI" ;;
-  gui)  INSTALL_GUI="$HAS_GUI" ;;
-  cli)  INSTALL_CLI="$HAS_CLI" ;;
-esac
-
-# Symlink local BIN_DIR/{agy,antigravity,gcloud} -> global SHARED_DIR (zero local binaries)
-mkdir -p "$BIN_DIR"
-if [ "$INSTALL_CLI" = "1" ]; then
-  ln -sfn "$SHARED_DIR/bin/agy" "$BIN_DIR/agy"
-  echo "[INFO] Symlinked CLI:    $BIN_DIR/agy -> $SHARED_DIR/bin/agy"
-fi
-if [ "$INSTALL_GUI" = "1" ]; then
-  ln -sfn "$SHARED_DIR/bin/antigravity" "$BIN_DIR/antigravity"
-  echo "[INFO] Symlinked GUI:    $BIN_DIR/antigravity -> $SHARED_DIR/bin/antigravity"
-fi
-if [ -x "$SHARED_DIR/google-cloud-sdk/bin/gcloud" ]; then
-  ln -sfn "$SHARED_DIR/google-cloud-sdk/bin/gcloud" "$BIN_DIR/gcloud"
-  echo "[INFO] Symlinked gcloud: $BIN_DIR/gcloud -> $SHARED_DIR/google-cloud-sdk/bin/gcloud"
-fi
-
-# 2. Seed per-user local configuration files under $HOME
+# 2. Seed per-user local configuration files under $HOME (zero binaries copied locally)
 mkdir -p -m 0700 \
   "$HOME/.gemini" \
   "$HOME/.gemini/config" \
@@ -791,7 +821,7 @@ EOF_ADC
   fi
 fi
 
-# 5. Optional launch (--gui or --cli)
+# 5. Auto-launch Desktop GUI by default (or CLI if --cli-only / --cli; skip with --no-launch)
 if [ "$DEFAULT_ENABLE_ADC" = "1" ]; then
   export AGY_ADC_AUTH="true"
 else
@@ -799,17 +829,29 @@ else
 fi
 unset GOOGLE_APPLICATION_CREDENTIALS || true
 
+if [ -z "$LAUNCH_MODE" ]; then
+  if [ "$INSTALL_GUI" = "1" ] && [ -x "$BIN_DIR/antigravity" ]; then
+    LAUNCH_MODE="gui"
+  elif [ "$INSTALL_CLI" = "1" ] && [ -x "$BIN_DIR/agy" ]; then
+    LAUNCH_MODE="cli"
+  else
+    LAUNCH_MODE="none"
+  fi
+fi
+
 if [ "$LAUNCH_MODE" = "gui" ]; then
   if [ ! -x "$BIN_DIR/antigravity" ]; then
     echo "[ERROR] Desktop GUI is not bundled in $SHARED_DIR." >&2
     exit 1
   fi
+  echo "[INFO] Launching Antigravity Desktop GUI ($BIN_DIR/antigravity)..."
   exec "$BIN_DIR/antigravity" "${APP_ARGS[@]}"
 elif [ "$LAUNCH_MODE" = "cli" ]; then
   if [ ! -x "$BIN_DIR/agy" ]; then
     echo "[ERROR] CLI is not bundled in $SHARED_DIR." >&2
     exit 1
   fi
+  echo "[INFO] Launching Antigravity CLI ($BIN_DIR/agy)..."
   exec "$BIN_DIR/agy" "${APP_ARGS[@]}"
 fi
 
@@ -819,26 +861,25 @@ echo "          Run 'antigravity' for Desktop GUI or 'agy' for CLI."
 EOF_BODY
 chmod 0755 "$BUNDLE_ROOT/agy.sh"
 
-# --- Step 6: Create .zip archive preserving symlinks & Unix executable permissions ---
+# --- Step 6: Create FLAT .zip archive so 'unzip bundle.zip -d <SHARED_PATH>' puts agy.sh, bin/, gui/, google-cloud-sdk/ directly in <SHARED_PATH> ---
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
 mkdir -p "$OUT_DIR"
 ZIP_PATH="$OUT_DIR/${BUNDLE_NAME}.zip"
 rm -f "$ZIP_PATH"
 
 if command -v zip >/dev/null 2>&1; then
-  (cd "$WORK_DIR" && zip -yqr "$ZIP_PATH" "$BUNDLE_NAME")
+  (cd "$BUNDLE_ROOT" && zip -yqr "$ZIP_PATH" .)
 else
-  python3 - "$WORK_DIR" "$BUNDLE_NAME" "$ZIP_PATH" << 'EOF_PYZIP'
+  python3 - "$BUNDLE_ROOT" "$ZIP_PATH" << 'EOF_PYZIP'
 import os, stat, sys, zipfile
 
-work_dir, bundle_name, zip_path = sys.argv[1], sys.argv[2], sys.argv[3]
-root = os.path.join(work_dir, bundle_name)
+root, zip_path = sys.argv[1], sys.argv[2]
 with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
   for dirpath, dirnames, filenames in os.walk(root):
     dirnames.sort()
     for fname in sorted(filenames):
       full = os.path.join(dirpath, fname)
-      rel = os.path.relpath(full, work_dir)
+      rel = os.path.relpath(full, root)
       st = os.lstat(full)
       zi = zipfile.ZipInfo(rel)
       if stat.S_ISLNK(st.st_mode):
@@ -853,4 +894,5 @@ EOF_PYZIP
 fi
 
 echo "Offline shared-folder ZIP bundle ready (shared=${SHARED_PATH}, agy=${agy_ver}, gui=${gui_bundled}, gcloud=${gcloud_bundled}): $ZIP_PATH"
-echo "Admin next step: unzip $ZIP_PATH into $SHARED_PATH (or strip top-level dir), then devs run $SHARED_PATH/agy.sh"
+echo "Admin next step: mkdir -p $SHARED_PATH && unzip -o $ZIP_PATH -d $SHARED_PATH"
+echo "Dev next step:   $SHARED_PATH/agy.sh"
