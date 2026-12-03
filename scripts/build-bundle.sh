@@ -1,42 +1,34 @@
 #!/usr/bin/env bash
-# Default Exporter: Builds a 100% offline-ready portable .zip bundle for a
-# global shared network folder (e.g. /vols/tools/antigravity or /opt/antigravity).
+# Default Exporter: Auto-harvests a champion's working local Antigravity setup
+# (CLI + Desktop GUI + gcloud + non-secret WIF configs — strictly stripping all
+# OAuth tokens/secrets) into a 100% offline-ready .zip bundle for a global
+# shared network folder.
 #
-# Everything needed at install time is packed into the .zip at build time:
-#   - bin/agy-bin                   (SHA-512 verified Antigravity CLI binary)
-#   - bin/agy                       (thin shared wrapper -> execs shared agy-bin)
-#   - gui/                          (optional unpacked Antigravity Desktop GUI)
-#   - bin/antigravity               (thin shared wrapper -> execs shared gui/antigravity)
-#   - google-cloud-sdk/             (bundled gcloud CLI for WIF browser login; zero sudo)
-#   - configs/*                     (WIF login config, saved_wif_provider seed, settings)
-#   - agy.sh                        (per-user installer: keeps ALL binaries in the shared
-#                                    folder, symlinks ~/.local/bin/{agy,antigravity,gcloud}
-#                                    into the shared folder, seeds local ~/.gemini configs,
-#                                    updates bash/zsh/tcsh profiles, and runs WIF SSO login)
+# Single required input:
+#   --shared-path <REMOTE_SHARED_PATH>   (or SHARED_PATH=<REMOTE_SHARED_PATH>)
+#   The remote/global shared network folder where the admin will unzip the .zip
+#   (e.g. /vols/tools/antigravity). This script ONLY builds the .zip — it never
+#   writes directly to SHARED_PATH.
 #
-# At user install time, ZERO external downloads occur — the ONLY external
-# network call is Workforce Identity Federation (Okta / Ping) authentication.
+# What happens when an end user runs agy.sh:
+#   - ZERO external downloads occur (only WIF SSO authentication reaches out).
+#   - ZERO binaries are copied locally; ~/.local/bin/{agy,antigravity,gcloud}
+#     are symlinks pointing into SHARED_PATH so every user automatically gets
+#     the latest binaries when the shared folder is updated.
+#   - ONLY per-user config files are written locally under $HOME.
 #
 # Usage:
-#   WIF_PROVIDER="locations/global/workforcePools/example-pool/providers/example-okta" \
-#   GCP_QUOTA_PROJECT="example-gcp-project" \
-#   GUI_SRC="/path/to/Antigravity-x64" \
-#     ./scripts/build-bundle.sh
+#   ./scripts/build-bundle.sh --shared-path /vols/tools/antigravity
 #
-# Optional Build-Time Variables:
-#   WIF_PROVIDER            (Required) locations/<loc>/workforcePools/<pool>/providers/<provider>
-#   GCP_QUOTA_PROJECT       Default GCP project ID written to settings & injected into ADC
-#   TARGET_ARCH             amd64 | arm64 (default: host arch)
-#   BUNDLE_AGY_BINARY       1 (default) to bundle CLI binary; 0 for config-only test
-#   AGY_CLI_SRC             Optional local path to an already-downloaded agy binary
-#   BUNDLE_GUI              1 (default) to bundle Desktop GUI if GUI_SRC/GUI_URL provided; 0 to skip
-#   GUI_SRC                 Local unpacked GUI dir (e.g. Antigravity-x64/) or .tar.gz/.zip archive
-#   GUI_URL                 Optional URL to fetch Linux GUI archive at build time
-#   BUNDLE_GCLOUD           1 (default) to bundle gcloud CLI into shared folder; 0 to skip
-#   GCLOUD_SRC              Optional local google-cloud-sdk/ dir or .tar.gz archive
-#   ENABLE_ADC              1 (default) to enable ADC in ~/.gemini/config/config.json; 0 for native WIF
+# Optional Overrides (auto-harvested from your local machine if omitted):
+#   WIF_PROVIDER            locations/<loc>/workforcePools/<pool>/providers/<provider>
+#   GCP_QUOTA_PROJECT       Default GCP project ID
+#   AGY_CLI_SRC             Local agy binary path
+#   GUI_SRC                 Local unpacked Desktop GUI dir or .tar.gz/.zip
+#   GCLOUD_SRC              Local google-cloud-sdk dir or .tar.gz
+#   ENABLE_ADC              1 or 0 (auto-detected from ~/.gemini/config/config.json)
 #   INCLUDE_ADMIN_SETTINGS  1 to include optional /etc/antigravity/admin_settings.json
-#   OUT_DIR                 Output directory for the .zip (default: <skill>/dist)
+#   OUT_DIR                 Output directory for .zip (default: <skill>/dist)
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -44,6 +36,7 @@ ROOT_DIR="$(cd "$SCRIPT_DIR/.." && pwd)"
 ASSETS_DIR="${ASSETS_DIR:-$ROOT_DIR/assets}"
 CONFIGS_DIR="${CONFIGS_DIR:-$ASSETS_DIR/configs}"
 
+SHARED_PATH="${SHARED_PATH:-}"
 WIF_PROVIDER="${WIF_PROVIDER:-}"
 GCP_QUOTA_PROJECT="${GCP_QUOTA_PROJECT:-}"
 BUNDLE_AGY_BINARY="${BUNDLE_AGY_BINARY:-1}"
@@ -53,9 +46,24 @@ GUI_SRC="${GUI_SRC:-}"
 GUI_URL="${GUI_URL:-}"
 BUNDLE_GCLOUD="${BUNDLE_GCLOUD:-1}"
 GCLOUD_SRC="${GCLOUD_SRC:-}"
-ENABLE_ADC="${ENABLE_ADC:-1}"
+ENABLE_ADC="${ENABLE_ADC:-}"
 INCLUDE_ADMIN_SETTINGS="${INCLUDE_ADMIN_SETTINGS:-0}"
 MANIFEST_BASE_URL="https://antigravity-cli-auto-updater-974169037036.us-central1.run.app"
+
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --shared-path) SHARED_PATH="$2"; shift 2 ;;
+    --out-dir)     OUT_DIR="$2"; shift 2 ;;
+    -h|--help)
+      echo "Usage: $0 --shared-path <REMOTE_SHARED_PATH> [--out-dir <DIR>]"
+      exit 0
+      ;;
+    *)
+      echo "[ERROR] Unknown argument: $1 (use --shared-path <REMOTE_SHARED_PATH>)" >&2
+      exit 1
+      ;;
+  esac
+done
 
 for cmd in curl sha512sum tar sed python3; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -64,11 +72,15 @@ for cmd in curl sha512sum tar sed python3; do
   fi
 done
 
-if [ -z "$WIF_PROVIDER" ]; then
-  echo "[ERROR] WIF_PROVIDER is required (this bundle always uses Workforce Identity Federation)." >&2
-  echo "        Example: WIF_PROVIDER='locations/global/workforcePools/example-pool/providers/example-okta' $0" >&2
+if [ -z "$SHARED_PATH" ] && [ -t 0 ]; then
+  read -rp "Enter the global shared network path where binaries will live (e.g. /vols/tools/antigravity): " SHARED_PATH
+fi
+if [ -z "$SHARED_PATH" ]; then
+  echo "[ERROR] --shared-path (or SHARED_PATH env var) is required." >&2
+  echo "        Example: $0 --shared-path /vols/tools/antigravity" >&2
   exit 1
 fi
+SHARED_PATH="${SHARED_PATH%/}"
 
 if [ -n "${TARGET_ARCH:-}" ]; then
   arch="$TARGET_ARCH"
@@ -86,6 +98,109 @@ case "$arch" in
   *) echo "[ERROR] Unsupported TARGET_ARCH: $arch (expected amd64 or arm64)" >&2; exit 1 ;;
 esac
 
+# --- Step 0: Auto-harvest WIF_PROVIDER, GCP_QUOTA_PROJECT, and ENABLE_ADC from local setup ---
+# Strictly reads ONLY non-secret metadata (never copies access/refresh tokens).
+eval "$(python3 - "$WIF_PROVIDER" "$GCP_QUOTA_PROJECT" "$ENABLE_ADC" << 'EOF_HARVEST'
+import json, os, re, shlex, subprocess, sys
+
+wif_provider = sys.argv[1].strip()
+project_id = sys.argv[2].strip()
+enable_adc = sys.argv[3].strip()
+home = os.path.expanduser("~")
+
+def read_json(path):
+  if not path or not os.path.isfile(path):
+    return {}
+  try:
+    with open(path, "r", encoding="utf-8") as f:
+      data = json.load(f)
+    return data if isinstance(data, dict) else {}
+  except (OSError, ValueError):
+    return {}
+
+def normalize_wif(val):
+  if not isinstance(val, str):
+    return ""
+  val = re.sub(r"^//iam\.googleapis\.com/", "", val.strip()).lstrip("/")
+  if re.match(r"^locations/[^/]+/workforcePools/[^/]+/providers/[^/]+$", val):
+    return val
+  return ""
+
+# 1. Harvest WIF_PROVIDER from local GUI/CLI token hints or WIF login config (metadata only)
+if not wif_provider:
+  for p in (
+      os.path.join(home, ".gemini", "jetski-standalone-oauth-token"),
+      os.path.join(home, ".gemini", "antigravity-cli", "antigravity-oauth-token"),
+  ):
+    d = read_json(p)
+    cand = normalize_wif(d.get("saved_wif_provider") or d.get("wif_provider") or "")
+    if cand:
+      wif_provider = cand
+      break
+
+if not wif_provider:
+  login_candidates = [
+      os.environ.get("CLOUDSDK_AUTH_LOGIN_CONFIG_FILE", ""),
+      os.path.join(home, ".config", "antigravity", "wif-login-config.json"),
+      os.path.join(home, ".config", "gcloud", "wif-login-config.json"),
+  ]
+  for p in login_candidates:
+    d = read_json(p)
+    cand = normalize_wif(d.get("audience") or "")
+    if cand:
+      wif_provider = cand
+      break
+
+# 2. Harvest GCP_QUOTA_PROJECT from local CLI settings, ADC file, or gcloud config
+if not project_id:
+  s = read_json(os.path.join(home, ".gemini", "antigravity-cli", "settings.json"))
+  gcp = s.get("gcp") if isinstance(s.get("gcp"), dict) else {}
+  if isinstance(gcp.get("project"), str) and gcp.get("project").strip():
+    project_id = gcp["project"].strip()
+
+if not project_id:
+  adc = read_json(os.path.join(home, ".config", "gcloud", "application_default_credentials.json"))
+  if isinstance(adc.get("quota_project_id"), str) and adc.get("quota_project_id").strip():
+    project_id = adc["quota_project_id"].strip()
+
+if not project_id:
+  try:
+    out = subprocess.check_output(
+        ["gcloud", "config", "get-value", "project"],
+        stderr=subprocess.DEVNULL,
+        text=True,
+    ).strip()
+    if out and out != "(unset)":
+      project_id = out
+  except (OSError, subprocess.SubprocessError):
+    pass
+
+# 3. Harvest ENABLE_ADC from ~/.gemini/config/config.json (default: 1)
+if not enable_adc:
+  c = read_json(os.path.join(home, ".gemini", "config", "config.json"))
+  us = c.get("userSettings") if isinstance(c.get("userSettings"), dict) else {}
+  if isinstance(us.get("enableAdc"), bool):
+    enable_adc = "1" if us["enableAdc"] else "0"
+  else:
+    enable_adc = "1"
+
+print(f"WIF_PROVIDER={shlex.quote(wif_provider)}")
+print(f"GCP_QUOTA_PROJECT={shlex.quote(project_id)}")
+print(f"ENABLE_ADC={shlex.quote(enable_adc)}")
+EOF_HARVEST
+)"
+
+if [ -z "$WIF_PROVIDER" ]; then
+  echo "[ERROR] Could not auto-detect WIF_PROVIDER from your local Antigravity/gcloud setup." >&2
+  echo "        Sign in with WIF once first, or pass WIF_PROVIDER='locations/global/workforcePools/<pool>/providers/<provider>'." >&2
+  exit 1
+fi
+
+echo "[INFO] Shared target path: $SHARED_PATH"
+echo "[INFO] Harvested WIF_PROVIDER: $WIF_PROVIDER"
+echo "[INFO] Harvested GCP_QUOTA_PROJECT: ${GCP_QUOTA_PROJECT:-<none>}"
+echo "[INFO] Harvested ENABLE_ADC: $ENABLE_ADC"
+
 WORK_DIR="$(mktemp -d)"
 trap 'rm -rf "$WORK_DIR"' EXIT
 
@@ -93,33 +208,66 @@ BUNDLE_NAME="antigravity-enterprise-bundle-linux-${arch}"
 BUNDLE_ROOT="$WORK_DIR/$BUNDLE_NAME"
 mkdir -p "$BUNDLE_ROOT/bin" "$BUNDLE_ROOT/configs"
 
-# 1. Stage JSON configuration files (always WIF)
-install -m 0644 "$CONFIGS_DIR/agy-cli-settings.json" "$BUNDLE_ROOT/configs/settings.json"
-
-python3 - "$WIF_PROVIDER" "$GCP_QUOTA_PROJECT" "$ENABLE_ADC" "$BUNDLE_ROOT/configs" << 'EOF_WIF'
+# --- Step 1: Harvest & sanitize local non-secret configuration files (always WIF) ---
+python3 - "$WIF_PROVIDER" "$GCP_QUOTA_PROJECT" "$ENABLE_ADC" "$CONFIGS_DIR" "$BUNDLE_ROOT/configs" << 'EOF_STAGE_CFG'
 import json, os, re, sys
 
 provider = re.sub(r"^//iam\.googleapis\.com/", "", sys.argv[1].strip()).lstrip("/")
 project_id = sys.argv[2].strip()
 enable_adc = sys.argv[3].strip() == "1"
-cfg_dir = sys.argv[4]
+tpl_dir = sys.argv[4]
+out_dir = sys.argv[5]
+home = os.path.expanduser("~")
 
 if not re.match(r"^locations/[^/]+/workforcePools/[^/]+/providers/[^/]+$", provider):
   raise SystemExit(
       f"[ERROR] WIF_PROVIDER must match 'locations/<loc>/workforcePools/<pool>/providers/<provider>', got: {provider}"
   )
 
-# 1a. saved_wif_provider seed (used by BOTH CLI and Desktop GUI)
-with open(os.path.join(cfg_dir, "wif-provider-seed.json"), "w", encoding="utf-8") as f:
+SECRET_KEYS = {
+    "access_token", "refresh_token", "id_token", "client_secret",
+    "token", "api_key", "apiKey", "password", "secret", "private_key",
+}
+
+def sanitize(obj):
+  if isinstance(obj, dict):
+    return {k: sanitize(v) for k, v in obj.items() if k not in SECRET_KEYS}
+  if isinstance(obj, list):
+    return [sanitize(v) for v in obj]
+  return obj
+
+def load_json(path, fallback):
+  if path and os.path.isfile(path):
+    try:
+      with open(path, "r", encoding="utf-8") as f:
+        data = json.load(f)
+      if isinstance(data, dict):
+        return sanitize(data)
+    except (OSError, ValueError):
+      pass
+  return fallback
+
+# 1a. CLI settings.json (harvest local ~/.gemini/antigravity-cli/settings.json if present)
+tpl_settings = load_json(os.path.join(tpl_dir, "agy-cli-settings.json"), {})
+cli_settings = load_json(os.path.join(home, ".gemini", "antigravity-cli", "settings.json"), tpl_settings)
+if project_id:
+  cli_settings.setdefault("gcp", {})["project"] = project_id
+  cli_settings["gcp"].setdefault("location", "global")
+with open(os.path.join(out_dir, "settings.json"), "w", encoding="utf-8") as f:
+  json.dump(cli_settings, f, indent=2)
+  f.write("\n")
+
+# 1b. saved_wif_provider seed (ONLY saved_wif_provider — zero tokens!)
+with open(os.path.join(out_dir, "wif-provider-seed.json"), "w", encoding="utf-8") as f:
   json.dump({"saved_wif_provider": provider}, f, indent=2)
   f.write("\n")
 
-# 1b. CLI onboarding seed
-with open(os.path.join(cfg_dir, "onboarding.json"), "w", encoding="utf-8") as f:
+# 1c. CLI onboarding seed
+with open(os.path.join(out_dir, "onboarding.json"), "w", encoding="utf-8") as f:
   json.dump({"previousAuthMethod": "wif"}, f, indent=2)
   f.write("\n")
 
-# 1c. gcloud Workforce Identity Pool login config
+# 1d. gcloud Workforce Identity Pool login config
 login_cfg = {
     "universe_domain": "googleapis.com",
     "universe_cloud_web_domain": "cloud.google",
@@ -129,29 +277,27 @@ login_cfg = {
     "token_url": "https://sts.googleapis.com/v1/oauthtoken",
     "token_info_url": "https://sts.googleapis.com/v1/introspect",
 }
-with open(os.path.join(cfg_dir, "wif-login-config.json"), "w", encoding="utf-8") as f:
+with open(os.path.join(out_dir, "wif-login-config.json"), "w", encoding="utf-8") as f:
   json.dump(login_cfg, f, indent=2)
   f.write("\n")
 
-# 1d. ~/.gemini/config/config.json
-with open(os.path.join(cfg_dir, "config.json"), "w", encoding="utf-8") as f:
-  json.dump({"userSettings": {"enableAdc": enable_adc}}, f, indent=2)
+# 1e. ~/.gemini/config/config.json (harvest local non-secret settings)
+app_cfg = load_json(os.path.join(home, ".gemini", "config", "config.json"), {})
+app_cfg.setdefault("userSettings", {})["enableAdc"] = enable_adc
+with open(os.path.join(out_dir, "config.json"), "w", encoding="utf-8") as f:
+  json.dump(app_cfg, f, indent=2)
   f.write("\n")
 
-# 1e. Patch gcp.project in settings.json if GCP_QUOTA_PROJECT is provided
-if project_id:
-  sp = os.path.join(cfg_dir, "settings.json")
-  with open(sp, "r", encoding="utf-8") as f:
-    sdata = json.load(f)
-  sdata.setdefault("gcp", {})["project"] = project_id
-  sdata["gcp"].setdefault("location", "global")
-  with open(sp, "w", encoding="utf-8") as f:
-    json.dump(sdata, f, indent=2)
-    f.write("\n")
-EOF_WIF
+# 1f. ~/.config/Antigravity/User/settings.json (harvest local GUI settings, enforce update disable)
+gui_settings = load_json(os.path.join(home, ".config", "Antigravity", "User", "settings.json"), {})
+gui_settings["update.mode"] = "none"
+gui_settings["update.titleBar"] = False
+with open(os.path.join(out_dir, "gui-user-settings.json"), "w", encoding="utf-8") as f:
+  json.dump(gui_settings, f, indent=2)
+  f.write("\n")
+EOF_STAGE_CFG
 chmod 0644 "$BUNDLE_ROOT/configs/"*.json
 
-# Optional system admin_settings.json
 if [ "$INCLUDE_ADMIN_SETTINGS" = "1" ]; then
   if [ ! -f "$CONFIGS_DIR/admin_settings.json" ]; then
     echo "[ERROR] INCLUDE_ADMIN_SETTINGS=1 requires $CONFIGS_DIR/admin_settings.json" >&2
@@ -160,15 +306,35 @@ if [ "$INCLUDE_ADMIN_SETTINGS" = "1" ]; then
   install -m 0644 "$CONFIGS_DIR/admin_settings.json" "$BUNDLE_ROOT/configs/admin_settings.json"
 fi
 
-# 2. Bundle Antigravity CLI binary (lives in shared folder; symlinked to users)
+# --- Step 2: Auto-detect & bundle Antigravity CLI binary (lives in SHARED_PATH) ---
+is_elf_binary() {
+  local f="$1"
+  [ -f "$f" ] && [ -x "$f" ] && [ "$(head -c 4 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]
+}
+
 agy_ver="config-only"
 if [ "$BUNDLE_AGY_BINARY" = "1" ]; then
+  if [ -z "$AGY_CLI_SRC" ]; then
+    # Auto-detect locally installed agy ELF binary
+    for cand in "$HOME/.local/bin/agy-bin" "$HOME/.local/bin/agy" "$(command -v agy 2>/dev/null || true)"; do
+      [ -n "$cand" ] || continue
+      real_cand="$(readlink -f "$cand" 2>/dev/null || echo "$cand")"
+      if is_elf_binary "$real_cand"; then
+        AGY_CLI_SRC="$real_cand"
+        break
+      elif [ -x "$(dirname "$real_cand")/agy-bin" ] && is_elf_binary "$(dirname "$real_cand")/agy-bin"; then
+        AGY_CLI_SRC="$(dirname "$real_cand")/agy-bin"
+        break
+      fi
+    done
+  fi
+
   if [ -n "$AGY_CLI_SRC" ]; then
     echo "Bundling local Antigravity CLI binary from $AGY_CLI_SRC..."
     install -m 0755 "$AGY_CLI_SRC" "$BUNDLE_ROOT/bin/agy-bin"
     agy_ver="local"
   else
-    echo "Fetching Antigravity CLI manifest for linux_${arch}..."
+    echo "Local agy binary not found; fetching Antigravity CLI manifest for linux_${arch}..."
     manifest_json="$(curl -fsSL "$MANIFEST_BASE_URL/manifests/linux_${arch}.json")"
     agy_ver="$(printf '%s' "$manifest_json" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
     agy_url="$(printf '%s' "$manifest_json" | sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
@@ -195,7 +361,6 @@ if [ "$BUNDLE_AGY_BINARY" = "1" ]; then
     esac
   fi
 
-  # Thin shared wrapper inside <shared>/bin/agy (users symlink ~/.local/bin/agy -> <shared>/bin/agy)
   cat << 'EOF_CLI_WRAP' > "$BUNDLE_ROOT/bin/agy"
 #!/usr/bin/env bash
 set -euo pipefail
@@ -210,7 +375,7 @@ EOF_CLI_WRAP
   chmod 0755 "$BUNDLE_ROOT/bin/agy"
 fi
 
-# 3. Bundle Antigravity Desktop GUI (lives in shared <shared>/gui/; symlinked to users)
+# --- Step 3: Auto-detect & bundle Antigravity Desktop GUI (lives in SHARED_PATH/gui/) ---
 gui_bundled="no"
 if [ "$BUNDLE_GUI" = "1" ]; then
   if [ -z "$GUI_SRC" ] && [ -n "$GUI_URL" ]; then
@@ -218,10 +383,25 @@ if [ "$BUNDLE_GUI" = "1" ]; then
     GUI_SRC="$WORK_DIR/gui_download"
     curl -fsSL -o "$GUI_SRC" "$GUI_URL"
   fi
+  if [ -z "$GUI_SRC" ]; then
+    # Auto-detect locally installed unpacked Desktop GUI directory
+    gui_cmd="$(command -v antigravity 2>/dev/null || true)"
+    gui_cmd_dir=""
+    if [ -n "$gui_cmd" ]; then
+      gui_cmd_dir="$(dirname "$(readlink -f "$gui_cmd" 2>/dev/null || echo "$gui_cmd")")"
+    fi
+    for cand_dir in "$gui_cmd_dir" "$HOME/Antigravity-x64" "$HOME/antigravity" "/opt/antigravity"; do
+      if [ -n "$cand_dir" ] && [ -x "$cand_dir/antigravity" ] && [ -f "$cand_dir/resources.pak" ]; then
+        GUI_SRC="$cand_dir"
+        break
+      fi
+    done
+  fi
+
   if [ -n "$GUI_SRC" ]; then
     mkdir -p "$BUNDLE_ROOT/gui"
     if [ -d "$GUI_SRC" ]; then
-      echo "Bundling Antigravity Desktop GUI directory from $GUI_SRC..."
+      echo "Bundling local Antigravity Desktop GUI from $GUI_SRC..."
       cp -a "$GUI_SRC/." "$BUNDLE_ROOT/gui/"
     elif [[ "$GUI_SRC" == *.tar.gz ]] || [[ "$GUI_SRC" == *.tgz ]]; then
       echo "Extracting Antigravity Desktop GUI tarball from $GUI_SRC..."
@@ -234,7 +414,6 @@ if [ "$BUNDLE_GUI" = "1" ]; then
       exit 1
     fi
 
-    # Locate antigravity executable inside gui/ (supports top-level or nested single folder)
     gui_rel_bin=""
     if [ -x "$BUNDLE_ROOT/gui/antigravity" ]; then
       gui_rel_bin="gui/antigravity"
@@ -264,13 +443,26 @@ EOF_GUI_WRAP
     chmod 0755 "$BUNDLE_ROOT/bin/antigravity"
     gui_bundled="yes"
   else
-    echo "[INFO] GUI_SRC/GUI_URL not set; skipping Desktop GUI binary bundling (set GUI_SRC=/path/to/Antigravity-x64 to include GUI)."
+    echo "[WARN] Could not auto-detect local Antigravity Desktop GUI (pass GUI_SRC=/path/to/Antigravity-x64 to include GUI)."
   fi
 fi
 
-# 4. Bundle gcloud CLI (lives in shared <shared>/google-cloud-sdk/; symlinked to users)
+# --- Step 4: Auto-detect & bundle gcloud CLI (lives in SHARED_PATH/google-cloud-sdk/) ---
 gcloud_bundled="no"
 if [ "$BUNDLE_GCLOUD" = "1" ]; then
+  if [ -z "$GCLOUD_SRC" ]; then
+    gcloud_cmd="$(command -v gcloud 2>/dev/null || true)"
+    if [ -n "$gcloud_cmd" ]; then
+      gcloud_real="$(readlink -f "$gcloud_cmd" 2>/dev/null || echo "$gcloud_cmd")"
+      gcloud_root="$(cd "$(dirname "$gcloud_real")/.." && pwd)"
+      if [ -x "$gcloud_root/bin/gcloud" ] && [ -d "$gcloud_root/lib/googlecloudsdk" ]; then
+        GCLOUD_SRC="$gcloud_root"
+      fi
+    elif [ -x "$HOME/google-cloud-sdk/bin/gcloud" ]; then
+      GCLOUD_SRC="$HOME/google-cloud-sdk"
+    fi
+  fi
+
   if [ -n "$GCLOUD_SRC" ]; then
     if [ -d "$GCLOUD_SRC" ]; then
       echo "Bundling local gcloud CLI from $GCLOUD_SRC..."
@@ -282,7 +474,7 @@ if [ "$BUNDLE_GCLOUD" = "1" ]; then
   else
     gcloud_tar="google-cloud-cli-linux-${gcloud_arch}.tar.gz"
     gcloud_url="https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/${gcloud_tar}"
-    echo "Downloading gcloud CLI (${gcloud_arch}) for offline bundle..."
+    echo "Local gcloud not found; downloading gcloud CLI (${gcloud_arch}) for offline bundle..."
     curl -fsSL -o "$WORK_DIR/$gcloud_tar" "$gcloud_url"
     tar -xzf "$WORK_DIR/$gcloud_tar" -C "$BUNDLE_ROOT"
   fi
@@ -293,7 +485,7 @@ if [ "$BUNDLE_GCLOUD" = "1" ]; then
   gcloud_bundled="yes"
 fi
 
-# 5. Generate standalone agy.sh inside the bundle (replaces install.sh)
+# --- Step 5: Generate standalone agy.sh wired to SHARED_PATH ---
 cat << 'EOF_HEADER' > "$BUNDLE_ROOT/agy.sh"
 #!/usr/bin/env bash
 #
@@ -301,25 +493,28 @@ cat << 'EOF_HEADER' > "$BUNDLE_ROOT/agy.sh"
 # Google Antigravity (CLI + Desktop GUI + gcloud).
 #
 # Design:
-#   - ALL binaries (agy, antigravity GUI, gcloud) remain in this global shared
-#     network folder. Updating the shared folder updates every user automatically.
+#   - ALL binaries (agy, antigravity GUI, gcloud) live in the global shared
+#     network folder (SHARED_PATH). Updating SHARED_PATH updates every user
+#     automatically.
 #   - ZERO external downloads occur during install; the ONLY external traffic
 #     is Workforce Identity Federation (Okta / Ping) browser authentication.
 #   - Creates symlinks in ~/.local/bin/{agy,antigravity,gcloud} pointing into
-#     this shared folder and writes ONLY per-user config files under $HOME.
+#     SHARED_PATH and writes ONLY per-user config files locally under $HOME.
 #   - Updates bash, zsh, and tcsh/csh profiles automatically.
 #
 set -euo pipefail
 
-SHARED_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
+SCRIPT_DIR="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")" && pwd)"
 EOF_HEADER
 
+printf 'DEFAULT_SHARED_PATH="%s"\n' "$SHARED_PATH" >> "$BUNDLE_ROOT/agy.sh"
 printf 'DEFAULT_PROJECT_ID="%s"\n' "$GCP_QUOTA_PROJECT" >> "$BUNDLE_ROOT/agy.sh"
 printf 'DEFAULT_WIF_PROVIDER="%s"\n' "$WIF_PROVIDER" >> "$BUNDLE_ROOT/agy.sh"
 printf 'DEFAULT_ENABLE_ADC="%s"\n' "$ENABLE_ADC" >> "$BUNDLE_ROOT/agy.sh"
 
 cat << 'EOF_BODY' >> "$BUNDLE_ROOT/agy.sh"
 
+SHARED_DIR="${SHARED_PATH:-$DEFAULT_SHARED_PATH}"
 BIN_DIR="${AGY_BIN_DIR:-$HOME/.local/bin}"
 PROJECT_ID="${PROJECT_ID:-$DEFAULT_PROJECT_ID}"
 FORCE_CONFIG="0"
@@ -332,11 +527,13 @@ show_help() {
   cat <<EOF
 Usage: $0 [options] [-- <app_args>...]
 
-Links shared Antigravity binaries (CLI, GUI, gcloud) into your local bin dir,
-seeds per-user configs under \$HOME, and runs Workforce Identity Federation
-(WIF) browser sign-in with zero external downloads.
+Symlinks shared Antigravity binaries (CLI, GUI, gcloud) from the global shared
+network folder into your local bin dir, copies ONLY per-user configs to \$HOME,
+and runs Workforce Identity Federation (WIF) browser sign-in with zero external
+downloads.
 
 Options:
+  --shared-path <DIR>    Override global shared binary folder (default: $DEFAULT_SHARED_PATH)
   --bin-dir <DIR>        Local symlink directory (default: $BIN_DIR)
   --project <PROJECT_ID> Override target GCP Project ID (default: ${DEFAULT_PROJECT_ID:-<prompt>})
   --skip-login           Install symlinks and local configs only (skip browser login)
@@ -350,6 +547,7 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
+    --shared-path)  SHARED_DIR="${2%/}"; shift 2 ;;
     --bin-dir)      BIN_DIR="$2"; shift 2 ;;
     --project)      PROJECT_ID="$2"; shift 2 ;;
     --skip-login)   SKIP_LOGIN="1"; shift ;;
@@ -362,6 +560,19 @@ while [[ $# -gt 0 ]]; do
     *)              echo "[ERROR] Unknown flag: $1" >&2; exit 1 ;;
   esac
 done
+
+# Support unzipping either directly into SHARED_DIR or into SHARED_DIR/<bundle-subdir>
+if [ ! -d "$SHARED_DIR/configs" ] && [ -d "$SCRIPT_DIR/configs" ]; then
+  CFG_SOURCE_DIR="$SCRIPT_DIR/configs"
+else
+  CFG_SOURCE_DIR="$SHARED_DIR/configs"
+fi
+
+if [ ! -d "$SHARED_DIR" ]; then
+  echo "[ERROR] Global shared folder not found: $SHARED_DIR" >&2
+  echo "        Unzip the bundle into $SHARED_DIR first, or pass --shared-path <DIR>." >&2
+  exit 1
+fi
 
 resolve_python() {
   if command -v python3 >/dev/null 2>&1; then
@@ -397,23 +608,22 @@ seed_if_absent() {
   fi
 }
 
-# Optional root-only MDM policy install
 if [ "$SYSTEM_MDM" = "1" ]; then
   if [ "$(id -u)" -ne 0 ]; then
     echo "[ERROR] --system-mdm requires root (run: sudo $0 --system-mdm)." >&2
     exit 1
   fi
-  if [ ! -f "$SHARED_DIR/configs/admin_settings.json" ]; then
-    echo "[ERROR] $SHARED_DIR/configs/admin_settings.json is not in this bundle." >&2
+  if [ ! -f "$CFG_SOURCE_DIR/admin_settings.json" ]; then
+    echo "[ERROR] $CFG_SOURCE_DIR/admin_settings.json is not in this bundle." >&2
     exit 1
   fi
   mkdir -p -m 0755 /etc/antigravity
-  install -m 0644 "$SHARED_DIR/configs/admin_settings.json" /etc/antigravity/admin_settings.json
+  install -m 0644 "$CFG_SOURCE_DIR/admin_settings.json" /etc/antigravity/admin_settings.json
   echo "[SUCCESS] Installed /etc/antigravity/admin_settings.json"
   exit 0
 fi
 
-# 1. Create symlinks in local BIN_DIR pointing to binaries in the global shared folder
+# 1. Symlink local BIN_DIR/{agy,antigravity,gcloud} -> global SHARED_DIR (zero local binaries)
 mkdir -p "$BIN_DIR"
 if [ -x "$SHARED_DIR/bin/agy" ]; then
   ln -sfn "$SHARED_DIR/bin/agy" "$BIN_DIR/agy"
@@ -428,7 +638,7 @@ if [ -x "$SHARED_DIR/google-cloud-sdk/bin/gcloud" ]; then
   echo "[INFO] Symlinked gcloud: $BIN_DIR/gcloud -> $SHARED_DIR/google-cloud-sdk/bin/gcloud"
 fi
 
-# 2. Seed per-user local configuration files under $HOME (zero binaries copied locally)
+# 2. Seed per-user local configuration files under $HOME
 mkdir -p -m 0700 \
   "$HOME/.gemini" \
   "$HOME/.gemini/config" \
@@ -437,34 +647,18 @@ mkdir -p -m 0700 \
   "$HOME/.config/antigravity" \
   "$HOME/.config/Antigravity/User"
 
-copy_user_cfg "$SHARED_DIR/configs/settings.json" "$HOME/.gemini/antigravity-cli/settings.json"
-copy_user_cfg "$SHARED_DIR/configs/wif-login-config.json" "$HOME/.config/antigravity/wif-login-config.json"
-copy_user_cfg "$SHARED_DIR/configs/config.json" "$HOME/.gemini/config/config.json"
+copy_user_cfg "$CFG_SOURCE_DIR/settings.json" "$HOME/.gemini/antigravity-cli/settings.json"
+copy_user_cfg "$CFG_SOURCE_DIR/wif-login-config.json" "$HOME/.config/antigravity/wif-login-config.json"
+copy_user_cfg "$CFG_SOURCE_DIR/config.json" "$HOME/.gemini/config/config.json"
+if [ -f "$CFG_SOURCE_DIR/gui-user-settings.json" ]; then
+  copy_user_cfg "$CFG_SOURCE_DIR/gui-user-settings.json" "$HOME/.config/Antigravity/User/settings.json"
+fi
 
-# Seed WIF provider hint for BOTH CLI and Desktop GUI
-seed_if_absent "$SHARED_DIR/configs/onboarding.json" "$HOME/.gemini/antigravity-cli/cache/onboarding.json"
-seed_if_absent "$SHARED_DIR/configs/wif-provider-seed.json" "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
-seed_if_absent "$SHARED_DIR/configs/wif-provider-seed.json" "$HOME/.gemini/jetski-standalone-oauth-token"
+seed_if_absent "$CFG_SOURCE_DIR/onboarding.json" "$HOME/.gemini/antigravity-cli/cache/onboarding.json"
+seed_if_absent "$CFG_SOURCE_DIR/wif-provider-seed.json" "$HOME/.gemini/antigravity-cli/antigravity-oauth-token"
+seed_if_absent "$CFG_SOURCE_DIR/wif-provider-seed.json" "$HOME/.gemini/jetski-standalone-oauth-token"
 
 PY="$(resolve_python)"
-
-# Disable GUI update checks & hide title-bar update button in user settings
-"$PY" - "$HOME/.config/Antigravity/User/settings.json" << 'EOF_GUI_SETTINGS'
-import json, os, sys
-p = sys.argv[1]
-data = {}
-if os.path.isfile(p):
-  try:
-    with open(p, "r", encoding="utf-8") as f:
-      data = json.load(f)
-  except (OSError, ValueError):
-    data = {}
-data["update.mode"] = "none"
-data["update.titleBar"] = False
-with open(p, "w", encoding="utf-8") as f:
-  json.dump(data, f, indent=2)
-  f.write("\n")
-EOF_GUI_SETTINGS
 
 # 3. Update shell profiles (bash, zsh, AND tcsh/csh)
 for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
@@ -580,12 +774,12 @@ elif [ "$LAUNCH_MODE" = "cli" ]; then
 fi
 
 echo ""
-echo "[SUCCESS] Setup complete! Binaries stay in $SHARED_DIR and are symlinked in $BIN_DIR."
+echo "[SUCCESS] Setup complete! Binaries live in $SHARED_DIR and are symlinked in $BIN_DIR."
 echo "          Run 'antigravity' for Desktop GUI or 'agy' for CLI."
 EOF_BODY
 chmod 0755 "$BUNDLE_ROOT/agy.sh"
 
-# 6. Create .zip archive preserving symlinks & Unix executable permissions
+# --- Step 6: Create .zip archive preserving symlinks & Unix executable permissions ---
 OUT_DIR="${OUT_DIR:-$ROOT_DIR/dist}"
 mkdir -p "$OUT_DIR"
 ZIP_PATH="$OUT_DIR/${BUNDLE_NAME}.zip"
@@ -618,4 +812,5 @@ with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
 EOF_PYZIP
 fi
 
-echo "Offline shared-folder ZIP bundle ready (agy=${agy_ver}, gui=${gui_bundled}, gcloud=${gcloud_bundled}): $ZIP_PATH"
+echo "Offline shared-folder ZIP bundle ready (shared=${SHARED_PATH}, agy=${agy_ver}, gui=${gui_bundled}, gcloud=${gcloud_bundled}): $ZIP_PATH"
+echo "Admin next step: unzip $ZIP_PATH into $SHARED_PATH (or strip top-level dir), then devs run $SHARED_PATH/agy.sh"

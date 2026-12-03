@@ -29,13 +29,11 @@ npx skills add brookswood/antigravity-enterprise-deploy
 ## Quick Start: Export an Offline Shared-Folder `.zip` Bundle (`agy.sh`)
 
 ```bash
-# 1. Offline shared-folder .zip (bundles CLI + Desktop GUI + gcloud + WIF configs + agy.sh)
-#    Team lead unzips once into a global shared network folder; devs run <shared>/agy.sh
-#    (zero sudo, zero external downloads — only WIF SSO reaches out; binaries stay in shared folder via symlinks)
-WIF_PROVIDER="locations/global/workforcePools/example-workforce-pool/providers/example-okta" \
-GCP_QUOTA_PROJECT="example-gcp-project" \
-GUI_SRC="/path/to/Antigravity-x64" \
-  ./scripts/build-bundle.sh
+# 1. Offline shared-folder .zip — install & sign in once manually, then pass ONLY --shared-path:
+#    Auto-harvests local WIF provider, project, non-secret settings (strips all tokens/secrets),
+#    CLI, Desktop GUI & gcloud into a self-contained .zip. Admin unzips into SHARED_PATH; devs run
+#    <SHARED_PATH>/agy.sh (zero sudo, zero external downloads — only WIF SSO; binaries stay shared via symlinks)
+./scripts/build-bundle.sh --shared-path /vols/tools/antigravity
 
 # 2. Universal zero-sudo, zero-gcloud native WIF launcher (binds Gemini Enterprise subscription automatically)
 ./scripts/agy-wif.sh \
