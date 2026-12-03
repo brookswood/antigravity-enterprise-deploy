@@ -517,6 +517,7 @@ cat << 'EOF_BODY' >> "$BUNDLE_ROOT/agy.sh"
 SHARED_DIR="${SHARED_PATH:-$DEFAULT_SHARED_PATH}"
 BIN_DIR="${AGY_BIN_DIR:-$HOME/.local/bin}"
 PROJECT_ID="${PROJECT_ID:-$DEFAULT_PROJECT_ID}"
+INSTALL_COMPONENTS=""
 FORCE_CONFIG="0"
 SKIP_LOGIN="0"
 LAUNCH_MODE=""
@@ -530,12 +531,15 @@ Usage: $0 [options] [-- <app_args>...]
 Symlinks shared Antigravity binaries (CLI, GUI, gcloud) from the global shared
 network folder into your local bin dir, copies ONLY per-user configs to \$HOME,
 and runs Workforce Identity Federation (WIF) browser sign-in with zero external
-downloads.
+downloads. Prompts interactively to install Both, GUI only, or CLI only.
 
 Options:
   --shared-path <DIR>    Override global shared binary folder (default: $DEFAULT_SHARED_PATH)
   --bin-dir <DIR>        Local symlink directory (default: $BIN_DIR)
   --project <PROJECT_ID> Override target GCP Project ID (default: ${DEFAULT_PROJECT_ID:-<prompt>})
+  --both                 Install both CLI and Desktop GUI symlinks (skip prompt)
+  --gui-only             Install Desktop GUI symlink only (skip prompt)
+  --cli-only             Install CLI symlink only (skip prompt)
   --skip-login           Install symlinks and local configs only (skip browser login)
   --force-config         Overwrite existing user settings.json / config.json
   --gui                  Launch Antigravity Desktop GUI after setup
@@ -550,6 +554,9 @@ while [[ $# -gt 0 ]]; do
     --shared-path)  SHARED_DIR="${2%/}"; shift 2 ;;
     --bin-dir)      BIN_DIR="$2"; shift 2 ;;
     --project)      PROJECT_ID="$2"; shift 2 ;;
+    --both)         INSTALL_COMPONENTS="both"; shift ;;
+    --gui-only)     INSTALL_COMPONENTS="gui"; shift ;;
+    --cli-only)     INSTALL_COMPONENTS="cli"; shift ;;
     --skip-login)   SKIP_LOGIN="1"; shift ;;
     --force-config|--force) FORCE_CONFIG="1"; shift ;;
     --gui)          LAUNCH_MODE="gui"; shift ;;
@@ -623,13 +630,46 @@ if [ "$SYSTEM_MDM" = "1" ]; then
   exit 0
 fi
 
-# 1. Symlink local BIN_DIR/{agy,antigravity,gcloud} -> global SHARED_DIR (zero local binaries)
+# 1. Interactive prompt for GUI, CLI, or Both when both are bundled
+HAS_CLI="0"
+HAS_GUI="0"
+[ -x "$SHARED_DIR/bin/agy" ] && HAS_CLI="1"
+[ -x "$SHARED_DIR/bin/antigravity" ] && HAS_GUI="1"
+
+if [ -z "$INSTALL_COMPONENTS" ]; then
+  if [ "$HAS_CLI" = "1" ] && [ "$HAS_GUI" = "1" ] && [ -t 0 ]; then
+    echo ""
+    echo "What would you like to install?"
+    echo "  1) Both CLI (agy) and Desktop GUI (antigravity) [default]"
+    echo "  2) Desktop GUI only (antigravity)"
+    echo "  3) CLI only (agy)"
+    read -rp "Choose [1-3] (default: 1): " choice
+    case "${choice:-1}" in
+      1|both|BOTH) INSTALL_COMPONENTS="both" ;;
+      2|gui|GUI)   INSTALL_COMPONENTS="gui" ;;
+      3|cli|CLI)   INSTALL_COMPONENTS="cli" ;;
+      *)           echo "[WARN] Unrecognized choice '$choice'; defaulting to Both."; INSTALL_COMPONENTS="both" ;;
+    esac
+  else
+    INSTALL_COMPONENTS="both"
+  fi
+fi
+
+INSTALL_CLI="0"
+INSTALL_GUI="0"
+case "$INSTALL_COMPONENTS" in
+  both) INSTALL_CLI="$HAS_CLI"; INSTALL_GUI="$HAS_GUI" ;;
+  gui)  INSTALL_GUI="$HAS_GUI" ;;
+  cli)  INSTALL_CLI="$HAS_CLI" ;;
+esac
+
+# Symlink local BIN_DIR/{agy,antigravity,gcloud} -> global SHARED_DIR (zero local binaries)
 mkdir -p "$BIN_DIR"
-if [ -x "$SHARED_DIR/bin/agy" ]; then
+if [ "$INSTALL_CLI" = "1" ]; then
   ln -sfn "$SHARED_DIR/bin/agy" "$BIN_DIR/agy"
   echo "[INFO] Symlinked CLI:    $BIN_DIR/agy -> $SHARED_DIR/bin/agy"
 fi
-if [ -x "$SHARED_DIR/bin/antigravity" ]; then
+if [ "$INSTALL_GUI" = "1" ]; then
   ln -sfn "$SHARED_DIR/bin/antigravity" "$BIN_DIR/antigravity"
   echo "[INFO] Symlinked GUI:    $BIN_DIR/antigravity -> $SHARED_DIR/bin/antigravity"
 fi
