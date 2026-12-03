@@ -26,30 +26,31 @@ git clone https://github.com/brookswood/antigravity-enterprise-deploy.git \
 npx skills add brookswood/antigravity-enterprise-deploy
 ```
 
-## Quick Start: Export a Portable `.zip` Bundle
+## Quick Start: Export an Offline Shared-Folder `.zip` Bundle (`agy.sh`)
 
 ```bash
-# 1. Recommended 1-step Ping Identity or Okta WIF .zip (zero gcloud CLI, zero typing by end users)
-WIF_PROVIDER="locations/global/workforcePools/example-workforce-pool/providers/ping-sso" \
+# 1. Offline shared-folder .zip (bundles CLI + Desktop GUI + gcloud + WIF configs + agy.sh)
+#    Team lead unzips once into a global shared network folder; devs run <shared>/agy.sh
+#    (zero sudo, zero external downloads — only WIF SSO reaches out; binaries stay in shared folder via symlinks)
+WIF_PROVIDER="locations/global/workforcePools/example-workforce-pool/providers/example-okta" \
+GCP_QUOTA_PROJECT="example-gcp-project" \
+GUI_SRC="/path/to/Antigravity-x64" \
   ./scripts/build-bundle.sh
 
-# 2. Optional Pattern B WIF + gcloud ADC .zip
-INCLUDE_WIF_ADC=1 GCP_QUOTA_PROJECT="example-gcp-project" ./scripts/build-bundle.sh
-
-# 3. Universal zero-sudo, zero-gcloud native WIF launcher (binds Gemini Enterprise subscription automatically)
+# 2. Universal zero-sudo, zero-gcloud native WIF launcher (binds Gemini Enterprise subscription automatically)
 ./scripts/agy-wif.sh \
   --pool-id example-workforce-pool \
   --provider-id example-okta-provider \
   --gui   # or omit --gui for CLI
 
-# 4. Optional PayGo gcloud ADC bootstrap script (auto-installs gcloud & agy locally if missing)
+# 3. Optional PayGo gcloud ADC bootstrap script (auto-installs gcloud & agy locally if missing)
 ./scripts/agy-wif-adc.sh \
   --pool-id example-workforce-pool \
   --provider-id example-okta-provider \
   --project example-gcp-project \
   --agy-dir ~/.local/bin
 
-# 5. Optional Red Hat RPM instead of .zip
+# 4. Optional Red Hat RPM instead of .zip
 WIF_PROVIDER="locations/global/workforcePools/example-workforce-pool/providers/ping-sso" \
   ./scripts/build-rpm.sh
 ```
@@ -67,7 +68,7 @@ antigravity-enterprise-deploy/
 ├── scripts/
 │   ├── agy-wif.sh                              # Universal zero-sudo, zero-gcloud native WIF launcher (GE subscription, GUI + CLI)
 │   ├── agy-wif-adc.sh                          # Optional PayGo gcloud ADC launcher (auto-installs gcloud & agy)
-│   ├── build-bundle.sh                         # Default exporter: portable .zip (agy + JSONs + install.sh)
+│   ├── build-bundle.sh                         # Default exporter: offline shared-folder .zip (CLI + GUI + gcloud + agy.sh)
 │   └── build-rpm.sh                            # Optional exporter: native Red Hat .rpm (rpmbuild)
 └── assets/
     ├── google-antigravity-config.spec          # Optional RPM spec (base + optional admin-policy)

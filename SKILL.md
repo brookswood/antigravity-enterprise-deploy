@@ -22,8 +22,8 @@ Produces **portable `.zip` installer bundles by default** (`bin/agy-bin` + pre-s
 
 ## Default vs. Optional Packaging Modes
 
-- **Default Mode — Portable `.zip` Bundle (`scripts/build-bundle.sh`):**
-  Exports `dist/antigravity-enterprise-bundle-linux-<arch>.zip` containing the SHA-512 verified `agy` binary, `settings.json`, pre-seeded WIF redirect files (`onboarding.json` + `wif-provider-seed.json`), and `install.sh` (`./install.sh` for zero-`sudo` user install, or `sudo ./install.sh --system`).
+- **Default Mode — Offline Shared-Folder `.zip` Bundle (`scripts/build-bundle.sh`):**
+  Exports `dist/antigravity-enterprise-bundle-linux-<arch>.zip` packing **everything needed at build time** — Antigravity CLI (`bin/agy-bin` + `bin/agy`), optional Desktop GUI (`gui/` + `bin/antigravity` via `GUI_SRC`), bundled `gcloud` (`google-cloud-sdk/`), WIF configs (`configs/`), and **`agy.sh`**. Unzip once into a global shared network folder (e.g., `/vols/tools/antigravity`); each user runs `<shared>/agy.sh` (zero `sudo`, zero external downloads — only WIF authentication reaches out), which **keeps all binaries in the shared folder**, creates `~/.local/bin/{agy,antigravity,gcloud}` symlinks pointing to the shared binaries, seeds local `$HOME` configs (including both CLI and Desktop GUI `saved_wif_provider` hints), updates `bash`/`zsh`/`tcsh` profiles, and runs browser-redirect WIF login.
 - **Optional Mode — Native Red Hat `.rpm` Package (`scripts/build-rpm.sh`):**
   Use **only** when the user explicitly requests a `.rpm` package for `dnf` / `yum` / Red Hat Satellite.
 
@@ -56,16 +56,19 @@ Produces **portable `.zip` installer bundles by default** (`bin/agy-bin` + pre-s
 
 ## Workflow Router
 
-1. **Default Action — Export the 1-Step WIF `.zip` Bundle (Zero `gcloud` Required):**
-   Edit `gcp.project` in the [CLI settings template](assets/configs/agy-cli-settings.json), then run the [portable ZIP bundle builder](scripts/build-bundle.sh) with your Ping Identity or Okta WIF provider resource name:
+1. **Default Action — Export the Offline Shared-Folder `.zip` Bundle (`agy.sh` + CLI + GUI + `gcloud`):**
+   Run the [offline ZIP bundle builder](scripts/build-bundle.sh) with your Ping Identity or Okta WIF provider resource name (and `GUI_SRC` pointing to the unpacked Desktop GUI folder or archive):
    ```bash
-   # Recommended: 1-step Ping Identity or Okta WIF .zip (no gcloud CLI, no provider typing by end users)
-   WIF_PROVIDER="locations/global/workforcePools/example-workforce-pool/providers/ping-sso" \
+   # Recommended: 100% offline-ready shared-folder .zip (always WIF, zero downloads at user install time)
+   WIF_PROVIDER="locations/global/workforcePools/example-workforce-pool/providers/example-okta" \
+   GCP_QUOTA_PROJECT="example-gcp-project" \
+   GUI_SRC="/path/to/Antigravity-x64" \
      ./scripts/build-bundle.sh
 
-   # End-user experience on target workstation:
-   #   1) unzip antigravity-enterprise-bundle-linux-amd64.zip && ./antigravity-enterprise-bundle-linux-amd64/install.sh
-   #   2) Run `agy` -> press Enter on "> 1. Continue with ping-sso" -> sign in via browser!
+   # Deployment:
+   #   1) Team lead unzips once into a global shared network folder (e.g. /vols/tools/antigravity)
+   #   2) Each dev runs /vols/tools/antigravity/agy.sh (no sudo) -> symlinks CLI/GUI/gcloud to shared
+   #      folder, seeds local ~/.gemini configs, updates bash/zsh/tcsh PATH, and runs Okta/Ping WIF SSO!
    ```
 2. **Ping Identity (`PingFederate` / `PingOne`) & Okta Workforce Pool Setup:**
    Read the [Ping Identity and Okta WIF authentication guide](references/wif-authentication.md) for side-by-side SAML 2.0 & OIDC Workforce Pool setup, Cloud IAM `principalSet` bindings, firewall allowlists, and the optional `gcloud` ADC alternative ([WIF login config example](assets/configs/wif-login-config.example.json) and [desktop ADC config template](assets/configs/user_app_config.json)).
