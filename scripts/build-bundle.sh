@@ -55,6 +55,9 @@ BUNDLE_GCLOUD="${BUNDLE_GCLOUD:-1}"
 GCLOUD_SRC="${GCLOUD_SRC:-}"
 ENABLE_ADC="${ENABLE_ADC:-}"
 MANIFEST_BASE_URL="https://antigravity-cli-auto-updater-974169037036.us-central1.run.app"
+HUB_UPDATER_BASE_URL="https://antigravity-hub-auto-updater-974169037036.us-central1.run.app"
+HUB_GCS_BASE_URL="https://storage.googleapis.com/antigravity-public/antigravity-hub"
+PRUNE_BUNDLE="${PRUNE_BUNDLE:-1}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -99,8 +102,8 @@ else
 fi
 
 case "$arch" in
-  amd64) gcloud_arch="x86_64" ;;
-  arm64) gcloud_arch="arm" ;;
+  amd64) gcloud_arch="x86_64"; gui_arch="x64" ;;
+  arm64) gcloud_arch="arm";    gui_arch="arm64" ;;
   *) echo "[ERROR] Unsupported TARGET_ARCH: $arch (expected amd64 or arm64)" >&2; exit 1 ;;
 esac
 
@@ -352,7 +355,7 @@ with open(out_path, "w", encoding="utf-8") as f:
 EOF_ADMIN_CFG
 chmod 0644 "$BUNDLE_ROOT/configs/admin_settings.json"
 
-# --- Step 2: Auto-detect & bundle Antigravity CLI binary (lives in SHARED_PATH) ---
+# --- Step 2: Fetch LATEST Antigravity CLI binary (fallback to local if offline) ---
 is_elf_binary() {
   local f="$1"
   [ -f "$f" ] && [ -x "$f" ] && [ "$(head -c 4 "$f" 2>/dev/null | od -An -tx1 | tr -d ' \n')" = "7f454c46" ]
@@ -360,51 +363,56 @@ is_elf_binary() {
 
 agy_ver="config-only"
 if [ "$BUNDLE_AGY_BINARY" = "1" ]; then
-  if [ -z "$AGY_CLI_SRC" ]; then
-    # Auto-detect locally installed agy ELF binary
-    for cand in "$HOME/.local/bin/agy-bin" "$HOME/.local/bin/agy" "$(command -v agy 2>/dev/null || true)"; do
-      [ -n "$cand" ] || continue
-      real_cand="$(readlink -f "$cand" 2>/dev/null || echo "$cand")"
-      if is_elf_binary "$real_cand"; then
-        AGY_CLI_SRC="$real_cand"
-        break
-      elif [ -x "$(dirname "$real_cand")/agy-bin" ] && is_elf_binary "$(dirname "$real_cand")/agy-bin"; then
-        AGY_CLI_SRC="$(dirname "$real_cand")/agy-bin"
-        break
-      fi
-    done
-  fi
-
   if [ -n "$AGY_CLI_SRC" ]; then
-    echo "Bundling local Antigravity CLI binary from $AGY_CLI_SRC..."
+    echo "Bundling explicit Antigravity CLI binary from $AGY_CLI_SRC..."
     install -m 0755 "$AGY_CLI_SRC" "$BUNDLE_ROOT/bin/agy-bin"
     agy_ver="local"
   else
-    echo "Local agy binary not found; fetching Antigravity CLI manifest for linux_${arch}..."
-    manifest_json="$(curl -fsSL "$MANIFEST_BASE_URL/manifests/linux_${arch}.json")"
-    agy_ver="$(printf '%s' "$manifest_json" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-    agy_url="$(printf '%s' "$manifest_json" | sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
-    agy_sha="$(printf '%s' "$manifest_json" | sed -n 's/.*"sha512"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+    echo "Fetching latest Antigravity CLI manifest for linux_${arch}..."
+    if manifest_json="$(curl -fsSL "$MANIFEST_BASE_URL/manifests/linux_${arch}.json" 2>/dev/null)"; then
+      agy_ver="$(printf '%s' "$manifest_json" | sed -n 's/.*"version"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+      agy_url="$(printf '%s' "$manifest_json" | sed -n 's/.*"url"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
+      agy_sha="$(printf '%s' "$manifest_json" | sed -n 's/.*"sha512"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p')"
 
-    echo "Downloading Antigravity CLI v${agy_ver} (${arch})..."
-    payload="$WORK_DIR/agy_payload"
-    curl -fsSL -o "$payload" "$agy_url"
+      echo "Downloading latest Antigravity CLI v${agy_ver} (${arch})..."
+      payload="$WORK_DIR/agy_payload"
+      curl -fsSL -o "$payload" "$agy_url"
 
-    actual_sha="$(sha512sum "$payload" | cut -d' ' -f1)"
-    if [ "$actual_sha" != "$agy_sha" ]; then
-      echo "[ERROR] SHA-512 checksum mismatch! Expected $agy_sha, got $actual_sha" >&2
-      exit 1
+      actual_sha="$(sha512sum "$payload" | cut -d' ' -f1)"
+      if [ "$actual_sha" != "$agy_sha" ]; then
+        echo "[ERROR] SHA-512 checksum mismatch! Expected $agy_sha, got $actual_sha" >&2
+        exit 1
+      fi
+
+      case "$agy_url" in
+        *.tar.gz*)
+          tar -xzf "$payload" -C "$WORK_DIR" antigravity
+          install -m 0755 "$WORK_DIR/antigravity" "$BUNDLE_ROOT/bin/agy-bin"
+          ;;
+        *)
+          install -m 0755 "$payload" "$BUNDLE_ROOT/bin/agy-bin"
+          ;;
+      esac
+    else
+      echo "[WARN] Could not reach CLI release manifest; falling back to local agy binary..."
+      for cand in "$HOME/.local/bin/agy-bin" "$HOME/.local/bin/agy" "$(command -v agy 2>/dev/null || true)"; do
+        [ -n "$cand" ] || continue
+        real_cand="$(readlink -f "$cand" 2>/dev/null || echo "$cand")"
+        if is_elf_binary "$real_cand"; then
+          AGY_CLI_SRC="$real_cand"
+          break
+        elif [ -x "$(dirname "$real_cand")/agy-bin" ] && is_elf_binary "$(dirname "$real_cand")/agy-bin"; then
+          AGY_CLI_SRC="$(dirname "$real_cand")/agy-bin"
+          break
+        fi
+      done
+      if [ -z "$AGY_CLI_SRC" ]; then
+        echo "[ERROR] Unable to download latest agy CLI and no local agy binary found." >&2
+        exit 1
+      fi
+      install -m 0755 "$AGY_CLI_SRC" "$BUNDLE_ROOT/bin/agy-bin"
+      agy_ver="local-fallback"
     fi
-
-    case "$agy_url" in
-      *.tar.gz*)
-        tar -xzf "$payload" -C "$WORK_DIR" antigravity
-        install -m 0755 "$WORK_DIR/antigravity" "$BUNDLE_ROOT/bin/agy-bin"
-        ;;
-      *)
-        install -m 0755 "$payload" "$BUNDLE_ROOT/bin/agy-bin"
-        ;;
-    esac
   fi
 
   cat << 'EOF_CLI_WRAP' > "$BUNDLE_ROOT/bin/agy"
@@ -421,16 +429,44 @@ EOF_CLI_WRAP
   chmod 0755 "$BUNDLE_ROOT/bin/agy"
 fi
 
-# --- Step 3: Auto-detect & bundle Antigravity Desktop GUI (lives in SHARED_PATH/gui/) ---
+# --- Step 3: Fetch LATEST Antigravity Desktop GUI (fallback to local if offline) ---
 gui_bundled="no"
+gui_ver="none"
 if [ "$BUNDLE_GUI" = "1" ]; then
-  if [ -z "$GUI_SRC" ] && [ -n "$GUI_URL" ]; then
-    echo "Downloading Antigravity Desktop GUI from $GUI_URL..."
-    GUI_SRC="$WORK_DIR/gui_download"
-    curl -fsSL -o "$GUI_SRC" "$GUI_URL"
+  if [ -z "$GUI_SRC" ] && [ -z "$GUI_URL" ]; then
+    echo "Fetching latest Antigravity Desktop GUI release metadata..."
+    if hub_meta="$(curl -fsSL "$HUB_UPDATER_BASE_URL/releases" 2>/dev/null)"; then
+      eval "$(python3 - "$hub_meta" << 'EOF_HUB_META'
+import json, shlex, sys
+try:
+  data = json.loads(sys.argv[1])
+  latest = data[0] if isinstance(data, list) and data else (data if isinstance(data, dict) else {})
+  v = str(latest.get("version", "")).strip()
+  eid = str(latest.get("execution_id", "")).strip()
+except Exception:
+  v, eid = "", ""
+print(f"hub_ver={shlex.quote(v)}")
+print(f"hub_eid={shlex.quote(eid)}")
+EOF_HUB_META
+)"
+      if [ -n "${hub_ver:-}" ] && [ -n "${hub_eid:-}" ]; then
+        GUI_URL="${HUB_GCS_BASE_URL}/${hub_ver}-${hub_eid}/linux-${gui_arch}/Antigravity.tar.gz"
+        gui_ver="$hub_ver"
+      fi
+    fi
   fi
+
+  if [ -z "$GUI_SRC" ] && [ -n "$GUI_URL" ]; then
+    echo "Downloading latest Antigravity Desktop GUI (${gui_ver}, linux-${gui_arch})..."
+    gui_dl="$WORK_DIR/Antigravity.tar.gz"
+    if curl -fsSL -o "$gui_dl" "$GUI_URL"; then
+      GUI_SRC="$gui_dl"
+    else
+      echo "[WARN] Failed to download Desktop GUI from $GUI_URL; checking local fallback..."
+    fi
+  fi
+
   if [ -z "$GUI_SRC" ]; then
-    # Auto-detect locally installed unpacked Desktop GUI directory
     gui_cmd="$(command -v antigravity 2>/dev/null || true)"
     gui_cmd_dir=""
     if [ -n "$gui_cmd" ]; then
@@ -439,6 +475,7 @@ if [ "$BUNDLE_GUI" = "1" ]; then
     for cand_dir in "$gui_cmd_dir" "$HOME/Antigravity-x64" "$HOME/antigravity" "/opt/antigravity"; do
       if [ -n "$cand_dir" ] && [ -x "$cand_dir/antigravity" ] && [ -f "$cand_dir/resources.pak" ]; then
         GUI_SRC="$cand_dir"
+        gui_ver="local-fallback"
         break
       fi
     done
@@ -447,17 +484,26 @@ if [ "$BUNDLE_GUI" = "1" ]; then
   if [ -n "$GUI_SRC" ]; then
     mkdir -p "$BUNDLE_ROOT/gui"
     if [ -d "$GUI_SRC" ]; then
-      echo "Bundling local Antigravity Desktop GUI from $GUI_SRC..."
+      echo "Bundling Antigravity Desktop GUI from $GUI_SRC..."
       cp -a "$GUI_SRC/." "$BUNDLE_ROOT/gui/"
+      [ "$gui_ver" = "none" ] && gui_ver="local"
     elif [[ "$GUI_SRC" == *.tar.gz ]] || [[ "$GUI_SRC" == *.tgz ]]; then
-      echo "Extracting Antigravity Desktop GUI tarball from $GUI_SRC..."
+      echo "Extracting Antigravity Desktop GUI tarball..."
       tar -xzf "$GUI_SRC" -C "$BUNDLE_ROOT/gui" --strip-components=1 2>/dev/null || tar -xzf "$GUI_SRC" -C "$BUNDLE_ROOT/gui"
     elif [[ "$GUI_SRC" == *.zip ]]; then
-      echo "Extracting Antigravity Desktop GUI zip from $GUI_SRC..."
+      echo "Extracting Antigravity Desktop GUI zip..."
       unzip -q "$GUI_SRC" -d "$BUNDLE_ROOT/gui"
     else
       echo "[ERROR] Unsupported GUI_SRC format: $GUI_SRC (expected directory, .tar.gz, or .zip)" >&2
       exit 1
+    fi
+
+    # Prune non-essential GUI bloat (keep en-US.pak + all runtime binaries/libs/resources)
+    if [ "$PRUNE_BUNDLE" = "1" ]; then
+      if [ -d "$BUNDLE_ROOT/gui/locales" ]; then
+        find "$BUNDLE_ROOT/gui/locales" -type f -name '*.pak' ! -name 'en-US.pak' -delete 2>/dev/null || true
+      fi
+      rm -f "$BUNDLE_ROOT/gui/LICENSES.chromium.html" "$BUNDLE_ROOT/gui/LICENSE.electron.txt" 2>/dev/null || true
     fi
 
     gui_rel_bin=""
@@ -487,46 +533,70 @@ fi
 exec "\$SHARED_ROOT/${gui_rel_bin}" "\$@"
 EOF_GUI_WRAP
     chmod 0755 "$BUNDLE_ROOT/bin/antigravity"
-    gui_bundled="yes"
+    gui_bundled="$gui_ver"
   else
-    echo "[WARN] Could not auto-detect local Antigravity Desktop GUI (pass GUI_SRC=/path/to/Antigravity-x64 to include GUI)."
+    echo "[ERROR] Could not download latest Desktop GUI or find a local copy (pass GUI_SRC=/path/to/Antigravity-x64)." >&2
+    exit 1
   fi
 fi
 
-# --- Step 4: Auto-detect & bundle gcloud CLI (lives in SHARED_PATH/google-cloud-sdk/) ---
+# --- Step 4: Fetch LATEST gcloud CLI (fallback to local if offline) & prune bloat ---
 gcloud_bundled="no"
 if [ "$BUNDLE_GCLOUD" = "1" ]; then
-  if [ -z "$GCLOUD_SRC" ]; then
-    gcloud_cmd="$(command -v gcloud 2>/dev/null || true)"
-    if [ -n "$gcloud_cmd" ]; then
-      gcloud_real="$(readlink -f "$gcloud_cmd" 2>/dev/null || echo "$gcloud_cmd")"
-      gcloud_root="$(cd "$(dirname "$gcloud_real")/.." && pwd)"
-      if [ -x "$gcloud_root/bin/gcloud" ] && [ -d "$gcloud_root/lib/googlecloudsdk" ]; then
-        GCLOUD_SRC="$gcloud_root"
-      fi
-    elif [ -x "$HOME/google-cloud-sdk/bin/gcloud" ]; then
-      GCLOUD_SRC="$HOME/google-cloud-sdk"
-    fi
-  fi
-
   if [ -n "$GCLOUD_SRC" ]; then
     if [ -d "$GCLOUD_SRC" ]; then
-      echo "Bundling local gcloud CLI from $GCLOUD_SRC..."
+      echo "Bundling explicit gcloud CLI from $GCLOUD_SRC..."
       cp -a "$GCLOUD_SRC" "$BUNDLE_ROOT/google-cloud-sdk"
     else
-      echo "Extracting local gcloud tarball $GCLOUD_SRC..."
+      echo "Extracting explicit gcloud tarball $GCLOUD_SRC..."
       tar -xzf "$GCLOUD_SRC" -C "$BUNDLE_ROOT"
     fi
   else
     gcloud_tar="google-cloud-cli-linux-${gcloud_arch}.tar.gz"
     gcloud_url="https://dl.google.com/dl/cloudsdk/channels/rapid/downloads/${gcloud_tar}"
-    echo "Local gcloud not found; downloading gcloud CLI (${gcloud_arch}) for offline bundle..."
-    curl -fsSL -o "$WORK_DIR/$gcloud_tar" "$gcloud_url"
-    tar -xzf "$WORK_DIR/$gcloud_tar" -C "$BUNDLE_ROOT"
+    echo "Downloading latest gcloud CLI (${gcloud_arch}) for offline bundle..."
+    if curl -fsSL -o "$WORK_DIR/$gcloud_tar" "$gcloud_url"; then
+      tar -xzf "$WORK_DIR/$gcloud_tar" -C "$BUNDLE_ROOT"
+    else
+      echo "[WARN] Failed to download gcloud; checking local fallback..."
+      gcloud_cmd="$(command -v gcloud 2>/dev/null || true)"
+      if [ -n "$gcloud_cmd" ]; then
+        gcloud_real="$(readlink -f "$gcloud_cmd" 2>/dev/null || echo "$gcloud_cmd")"
+        gcloud_root="$(cd "$(dirname "$gcloud_real")/.." && pwd)"
+        if [ -x "$gcloud_root/bin/gcloud" ] && [ -d "$gcloud_root/lib/googlecloudsdk" ]; then
+          cp -a "$gcloud_root" "$BUNDLE_ROOT/google-cloud-sdk"
+        fi
+      elif [ -x "$HOME/google-cloud-sdk/bin/gcloud" ]; then
+        cp -a "$HOME/google-cloud-sdk" "$BUNDLE_ROOT/google-cloud-sdk"
+      fi
+    fi
   fi
+
   if [ ! -x "$BUNDLE_ROOT/google-cloud-sdk/bin/gcloud" ]; then
     echo "[ERROR] Bundled gcloud binary not found at $BUNDLE_ROOT/google-cloud-sdk/bin/gcloud" >&2
     exit 1
+  fi
+
+  # Prune unnecessary gcloud components (gsutil, bq, anthoscli, docs, pkg metadata, __pycache__)
+  # Keeps gcloud CLI + auth/WIF + bundled Python 3 100% functional while cutting ~50% of zip size.
+  if [ "$PRUNE_BUNDLE" = "1" ]; then
+    rm -rf \
+      "$BUNDLE_ROOT/google-cloud-sdk/platform/gsutil" \
+      "$BUNDLE_ROOT/google-cloud-sdk/platform/bq" \
+      "$BUNDLE_ROOT/google-cloud-sdk/help" \
+      "$BUNDLE_ROOT/google-cloud-sdk/deb" \
+      "$BUNDLE_ROOT/google-cloud-sdk/rpm" \
+      "$BUNDLE_ROOT/google-cloud-sdk/.install" \
+      "$BUNDLE_ROOT/google-cloud-sdk/RELEASE_NOTES" \
+      "$BUNDLE_ROOT/google-cloud-sdk/LICENSE" \
+      "$BUNDLE_ROOT/google-cloud-sdk/bin/gsutil" \
+      "$BUNDLE_ROOT/google-cloud-sdk/bin/bq" \
+      "$BUNDLE_ROOT/google-cloud-sdk/bin/anthoscli" \
+      "$BUNDLE_ROOT/google-cloud-sdk/bin/docker-credential-gcloud" \
+      "$BUNDLE_ROOT/google-cloud-sdk/bin/git-credential-gcloud.sh" \
+      2>/dev/null || true
+    find "$BUNDLE_ROOT/google-cloud-sdk" -type d -name '__pycache__' -exec rm -rf {} + 2>/dev/null || true
+    find "$BUNDLE_ROOT/google-cloud-sdk" -type f -name '*.pyc' -delete 2>/dev/null || true
   fi
   gcloud_bundled="yes"
 fi
