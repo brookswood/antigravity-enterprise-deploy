@@ -27,7 +27,10 @@
 #   GUI_SRC                 Local unpacked Desktop GUI dir or .tar.gz/.zip
 #   GCLOUD_SRC              Local google-cloud-sdk dir or .tar.gz
 #   ENABLE_ADC              1 or 0 (auto-detected from ~/.gemini/config/config.json)
-#   INCLUDE_ADMIN_SETTINGS  1 to include optional /etc/antigravity/admin_settings.json
+#   LICENSE_TYPE            enterprise (default) | paygo (written to configs/admin_settings.json)
+#   GCP_LOCATION            global (default) | us | eu (paired with GCP_QUOTA_PROJECT in admin_settings.json)
+#   CA_CERT_PATH            Optional corporate PEM CA bundle path for admin_settings.json
+#   PROXY_ADDRESS           Optional forward proxy URL for admin_settings.json
 #   OUT_DIR                 Output directory for .zip (default: <skill>/dist)
 set -euo pipefail
 
@@ -39,6 +42,10 @@ CONFIGS_DIR="${CONFIGS_DIR:-$ASSETS_DIR/configs}"
 SHARED_PATH="${SHARED_PATH:-}"
 WIF_PROVIDER="${WIF_PROVIDER:-}"
 GCP_QUOTA_PROJECT="${GCP_QUOTA_PROJECT:-}"
+GCP_LOCATION="${GCP_LOCATION:-global}"
+LICENSE_TYPE="${LICENSE_TYPE:-enterprise}"
+CA_CERT_PATH="${CA_CERT_PATH:-}"
+PROXY_ADDRESS="${PROXY_ADDRESS:-}"
 BUNDLE_AGY_BINARY="${BUNDLE_AGY_BINARY:-1}"
 AGY_CLI_SRC="${AGY_CLI_SRC:-}"
 BUNDLE_GUI="${BUNDLE_GUI:-1}"
@@ -47,7 +54,6 @@ GUI_URL="${GUI_URL:-}"
 BUNDLE_GCLOUD="${BUNDLE_GCLOUD:-1}"
 GCLOUD_SRC="${GCLOUD_SRC:-}"
 ENABLE_ADC="${ENABLE_ADC:-}"
-INCLUDE_ADMIN_SETTINGS="${INCLUDE_ADMIN_SETTINGS:-0}"
 MANIFEST_BASE_URL="https://antigravity-cli-auto-updater-974169037036.us-central1.run.app"
 
 while [[ $# -gt 0 ]]; do
@@ -298,13 +304,53 @@ with open(os.path.join(out_dir, "gui-user-settings.json"), "w", encoding="utf-8"
 EOF_STAGE_CFG
 chmod 0644 "$BUNDLE_ROOT/configs/"*.json
 
-if [ "$INCLUDE_ADMIN_SETTINGS" = "1" ]; then
-  if [ ! -f "$CONFIGS_DIR/admin_settings.json" ]; then
-    echo "[ERROR] INCLUDE_ADMIN_SETTINGS=1 requires $CONFIGS_DIR/admin_settings.json" >&2
-    exit 1
-  fi
-  install -m 0644 "$CONFIGS_DIR/admin_settings.json" "$BUNDLE_ROOT/configs/admin_settings.json"
-fi
+# 1g. Always generate a schema-compliant optional configs/admin_settings.json
+#     (deployed only if IT runs `sudo <shared>/agy.sh --system-mdm`; never required for user installs).
+#     Leaves agentControls unset so users retain Turbo mode; enforces dependentRequired on gcpProjectId/gcpLocation/licenseType.
+python3 - "$WIF_PROVIDER" "$GCP_QUOTA_PROJECT" "$GCP_LOCATION" "$LICENSE_TYPE" "$CA_CERT_PATH" "$PROXY_ADDRESS" "$BUNDLE_ROOT/configs/admin_settings.json" << 'EOF_ADMIN_CFG'
+import json, re, sys
+
+provider = re.sub(r"^//iam\.googleapis\.com/", "", sys.argv[1].strip()).lstrip("/")
+project_id = sys.argv[2].strip()
+gcp_location = sys.argv[3].strip() or "global"
+license_type = sys.argv[4].strip() or "enterprise"
+ca_cert_path = sys.argv[5].strip()
+proxy_address = sys.argv[6].strip()
+out_path = sys.argv[7]
+
+if gcp_location not in ("global", "us", "eu"):
+  raise SystemExit(f"[ERROR] GCP_LOCATION must be 'global', 'us', or 'eu', got: {gcp_location}")
+if license_type not in ("enterprise", "paygo"):
+  raise SystemExit(f"[ERROR] LICENSE_TYPE must be 'enterprise' or 'paygo', got: {license_type}")
+
+auth_controls = {
+    "disableConsumerLogin": True,
+    "wifProvider": provider,
+    "licenseType": license_type,
+}
+if project_id:
+  auth_controls["gcpProjectId"] = project_id
+  auth_controls["gcpLocation"] = gcp_location
+
+admin_cfg = {
+    "authControls": auth_controls,
+    "browserControls": {
+        "javascriptExecutionPolicy": "request_review",
+    },
+    "featureControls": {
+        "remoteControlEnabled": False,
+    },
+}
+if ca_cert_path:
+  admin_cfg["caCertPath"] = ca_cert_path
+if proxy_address:
+  admin_cfg["proxy"] = {"address": proxy_address}
+
+with open(out_path, "w", encoding="utf-8") as f:
+  json.dump(admin_cfg, f, indent=2)
+  f.write("\n")
+EOF_ADMIN_CFG
+chmod 0644 "$BUNDLE_ROOT/configs/admin_settings.json"
 
 # --- Step 2: Auto-detect & bundle Antigravity CLI binary (lives in SHARED_PATH) ---
 is_elf_binary() {

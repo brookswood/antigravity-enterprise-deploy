@@ -29,18 +29,16 @@ Produces **portable `.zip` installer bundles by default** (`bin/agy-bin` + pre-s
 
 ## Critical Gotchas (Prevent Silent Misconfigurations)
 
-1. **How 1-Step WIF Redirect Works Without `gcloud` CLI:**
-   Neither `settings.json` nor `admin_settings.json` accepts a `wifProvider` key (`admin_settings.json` enforces `additionalProperties: false`; `settings.json` ignores unknown keys). To give end users a **1-step redirect straight to Ping or Okta** with **zero `gcloud` CLI and zero manual provider typing**, pass `WIF_PROVIDER="locations/global/workforcePools/{pool_id}/providers/{provider_id}"` to `scripts/build-bundle.sh`. That pre-seeds three `0600` files under `~/.gemini/antigravity-cli/` (only if absent so active tokens are never overwritten):
-   - `settings.json`: pre-fills `gcp.project` and `gcp.location` (`"global"`).
-   - `cache/onboarding.json`: `{"previousAuthMethod": "wif"}` ([onboarding seed template](assets/configs/onboarding.json)).
-   - `antigravity-oauth-token`: `{"saved_wif_provider": "locations/global/workforcePools/{pool_id}/providers/{provider_id}"}` ([WIF provider seed example](assets/configs/wif-provider-seed.example.json)).
-   On first launch, `agy` immediately highlights **`> 1. Continue with {provider_id}`** — the user presses `Enter` once and is redirected straight to Ping or Okta SSO!
+1. **Pre-Seeding WIF & Locking Enterprise Login (`authControls` vs. User-Level Seeds):**
+   - **Zero-`sudo` user-level seed:** `agy.sh` seeds `~/.gemini/antigravity-cli/cache/onboarding.json` (`{"previousAuthMethod": "wif"}`), `~/.gemini/antigravity-cli/antigravity-oauth-token` (`saved_wif_provider`), and `~/.gemini/jetski-standalone-oauth-token` (`saved_wif_provider`) only if absent so active tokens are never overwritten.
+   - **Optional 1-time IT `/etc/antigravity/admin_settings.json` (`sudo ./agy.sh --system-mdm`):** Plain JSON file (`0644`, `root:root` — **no CA signing or MDM software required**). Supports `authControls` (`disableConsumerLogin: true`, `wifProvider`, `licenseType: "enterprise"|"paygo"`, and `gcpProjectId` + `gcpLocation: "global"|"us"|"eu"`). Locking `authControls` blocks personal Gmail sign-in, locks SSO/ADC to the WIF provider, and auto-binds the user's **Gemini Enterprise** subscription (even under `gcloud` ADC mode) with zero PayGo fallback.
+   - **Fail-closed guardrails:** `admin_settings.json` enforces `additionalProperties: false`; must be world-readable `0644` (a `0600` root-only file blocks all sign-ins); `gcpProjectId` and `gcpLocation` must always be paired together with `licenseType`; and for Gemini Enterprise users, runtime controls like `pluginControls` are managed in Google Cloud Console (ignored in local `admin_settings.json`).
 2. **Exact `agy` User Settings Path (`~/.gemini/antigravity-cli/settings.json`):**
    `agy` reads CLI preferences from `~/.gemini/antigravity-cli/settings.json` (`0600`), **not** bare `~/.gemini/settings.json`.
 3. **`AGY_CLI_DISABLE_AUTO_UPDATE` Requires Literal Lowercase `"true"`:**
    Export `AGY_CLI_DISABLE_AUTO_UPDATE="true"` (literal lowercase `"true"` — `"1"` does **not** disable self-update checks).
-4. **MDM & `/etc/antigravity/admin_settings.json` Are Strictly Optional:**
-   Omit `admin_settings.json` (`INCLUDE_ADMIN_SETTINGS=0`, default) unless you need root-locked (`0644`, `root:root`) governance ceilings (`agentControls`, `browserControls`, `mcpControls`, `pluginControls`, `featureControls`), JetBrains/Zed file policy, or a custom Enterprise Gateway (`gateway.enabled: true`).
+4. **Optional `/etc/antigravity/admin_settings.json` (`sudo ./agy.sh --system-mdm`):**
+   `build-bundle.sh` always includes a schema-compliant `configs/admin_settings.json` (with `authControls`, `featureControls.remoteControlEnabled: false`, and `browserControls.javascriptExecutionPolicy: "request_review"`, leaving `agentControls` uncapped so Turbo mode remains available). Regular `./agy.sh` never requires `sudo`; IT can optionally run `sudo <shared>/agy.sh --system-mdm` once per VM to enforce pre-login WIF + Gemini Enterprise seat auto-binding.
 5. **Non-Interactive SSH Safety:**
    Non-login SSH commands (`ssh host agy ...`) skip `~/.bashrc` and `/etc/profile.d/*.sh`. Both `build-bundle.sh` and `build-rpm.sh` install a lightweight `agy` wrapper that idempotently seeds missing `0600` user files right before `exec`.
 
