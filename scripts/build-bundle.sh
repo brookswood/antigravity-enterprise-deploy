@@ -31,6 +31,12 @@
 #   GCP_LOCATION            global (default) | us | eu (paired with GCP_QUOTA_PROJECT in admin_settings.json)
 #   CA_CERT_PATH            Optional corporate PEM CA bundle path for admin_settings.json
 #   PROXY_ADDRESS           Optional forward proxy URL for admin_settings.json
+# Optional Proxy Configuration (never hardcoded — opt-in via flags or env vars):
+#   --use-proxy             Harvest current shell http_proxy/https_proxy/no_proxy into bundle defaults
+#   --http-proxy <URL>      HTTP proxy URL (e.g. http://proxy.corp.example.com:3128)
+#   --https-proxy <URL>     HTTPS proxy URL (defaults to --http-proxy if omitted)
+#   --no-proxy <LIST>       Comma-separated no_proxy list (127.0.0.1,localhost,::1 auto-included)
+#   --gcp-location <LOC>    global (default) | us | eu (for admin_settings.json)
 #   OUT_DIR                 Output directory for .zip (default: <skill>/dist)
 set -euo pipefail
 
@@ -46,6 +52,10 @@ GCP_LOCATION="${GCP_LOCATION:-global}"
 LICENSE_TYPE="${LICENSE_TYPE:-enterprise}"
 CA_CERT_PATH="${CA_CERT_PATH:-}"
 PROXY_ADDRESS="${PROXY_ADDRESS:-}"
+USE_PROXY="${USE_PROXY:-0}"
+BUNDLE_HTTP_PROXY="${BUNDLE_HTTP_PROXY:-}"
+BUNDLE_HTTPS_PROXY="${BUNDLE_HTTPS_PROXY:-}"
+BUNDLE_NO_PROXY="${BUNDLE_NO_PROXY:-}"
 BUNDLE_AGY_BINARY="${BUNDLE_AGY_BINARY:-1}"
 AGY_CLI_SRC="${AGY_CLI_SRC:-}"
 BUNDLE_GUI="${BUNDLE_GUI:-1}"
@@ -61,10 +71,15 @@ PRUNE_BUNDLE="${PRUNE_BUNDLE:-1}"
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --shared-path) SHARED_PATH="$2"; shift 2 ;;
-    --out-dir)     OUT_DIR="$2"; shift 2 ;;
+    --shared-path)  SHARED_PATH="$2"; shift 2 ;;
+    --out-dir)      OUT_DIR="$2"; shift 2 ;;
+    --gcp-location) GCP_LOCATION="$2"; shift 2 ;;
+    --use-proxy)    USE_PROXY="1"; shift ;;
+    --http-proxy)   BUNDLE_HTTP_PROXY="$2"; shift 2 ;;
+    --https-proxy)  BUNDLE_HTTPS_PROXY="$2"; shift 2 ;;
+    --no-proxy)     BUNDLE_NO_PROXY="$2"; shift 2 ;;
     -h|--help)
-      echo "Usage: $0 --shared-path <REMOTE_SHARED_PATH> [--out-dir <DIR>]"
+      echo "Usage: $0 --shared-path <REMOTE_SHARED_PATH> [--out-dir <DIR>] [--gcp-location global|us|eu] [--use-proxy] [--http-proxy <URL>] [--https-proxy <URL>] [--no-proxy <LIST>]"
       exit 0
       ;;
     *)
@@ -73,6 +88,27 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+# Optional proxy capture (never hardcoded; only populated if user opted in via flags/env)
+if [ "$USE_PROXY" = "1" ]; then
+  [ -z "$BUNDLE_HTTP_PROXY" ]  && BUNDLE_HTTP_PROXY="${http_proxy:-${HTTP_PROXY:-}}"
+  [ -z "$BUNDLE_HTTPS_PROXY" ] && BUNDLE_HTTPS_PROXY="${https_proxy:-${HTTPS_PROXY:-}}"
+  [ -z "$BUNDLE_NO_PROXY" ]    && BUNDLE_NO_PROXY="${no_proxy:-${NO_PROXY:-}}"
+fi
+if [ -n "$BUNDLE_HTTP_PROXY" ] && [ -z "$BUNDLE_HTTPS_PROXY" ]; then
+  BUNDLE_HTTPS_PROXY="$BUNDLE_HTTP_PROXY"
+fi
+if [ -n "$BUNDLE_HTTPS_PROXY" ] && [ -z "$BUNDLE_HTTP_PROXY" ]; then
+  BUNDLE_HTTP_PROXY="$BUNDLE_HTTPS_PROXY"
+fi
+if [ -n "$BUNDLE_HTTP_PROXY" ] || [ -n "$BUNDLE_HTTPS_PROXY" ]; then
+  for loopback in "127.0.0.1" "localhost" "::1"; do
+    case ",${BUNDLE_NO_PROXY}," in
+      *",${loopback},"*) ;;
+      *) BUNDLE_NO_PROXY="${BUNDLE_NO_PROXY:+${BUNDLE_NO_PROXY},}${loopback}" ;;
+    esac
+  done
+fi
 
 for cmd in curl sha512sum tar sed python3; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
@@ -628,12 +664,20 @@ printf 'DEFAULT_SHARED_PATH="%s"\n' "$SHARED_PATH" >> "$BUNDLE_ROOT/agy.sh"
 printf 'DEFAULT_PROJECT_ID="%s"\n' "$GCP_QUOTA_PROJECT" >> "$BUNDLE_ROOT/agy.sh"
 printf 'DEFAULT_WIF_PROVIDER="%s"\n' "$WIF_PROVIDER" >> "$BUNDLE_ROOT/agy.sh"
 printf 'DEFAULT_ENABLE_ADC="%s"\n' "$ENABLE_ADC" >> "$BUNDLE_ROOT/agy.sh"
+printf 'DEFAULT_HTTP_PROXY="%s"\n' "$BUNDLE_HTTP_PROXY" >> "$BUNDLE_ROOT/agy.sh"
+printf 'DEFAULT_HTTPS_PROXY="%s"\n' "$BUNDLE_HTTPS_PROXY" >> "$BUNDLE_ROOT/agy.sh"
+printf 'DEFAULT_NO_PROXY="%s"\n' "$BUNDLE_NO_PROXY" >> "$BUNDLE_ROOT/agy.sh"
 
 cat << 'EOF_BODY' >> "$BUNDLE_ROOT/agy.sh"
 
 SHARED_DIR="${SHARED_PATH:-$DEFAULT_SHARED_PATH}"
 BIN_DIR="${AGY_BIN_DIR:-$HOME/.local/bin}"
 PROJECT_ID="${PROJECT_ID:-$DEFAULT_PROJECT_ID}"
+HTTP_PROXY_CFG="$DEFAULT_HTTP_PROXY"
+HTTPS_PROXY_CFG="$DEFAULT_HTTPS_PROXY"
+NO_PROXY_CFG="$DEFAULT_NO_PROXY"
+USE_SHELL_PROXY="0"
+DISABLE_PROXY_CFG="0"
 INSTALL_COMPONENTS=""
 FORCE_CONFIG="0"
 SKIP_LOGIN="0"
@@ -662,6 +706,11 @@ Options:
   --gui                  Launch Antigravity Desktop GUI after setup (default)
   --cli                  Launch Antigravity CLI (agy) after setup
   --no-launch            Do not auto-launch Antigravity after setup
+  --use-proxy            Persist your current shell http_proxy/https_proxy/no_proxy into shell rc
+  --http-proxy <URL>     Configure HTTP proxy URL (never hardcoded; also sets HTTPS if omitted)
+  --https-proxy <URL>    Configure HTTPS proxy URL
+  --no-proxy <LIST>      Comma-separated no_proxy hosts (127.0.0.1,localhost,::1 auto-included)
+  --no-proxy-config      Do not write proxy env vars to shell rc even if bundle includes defaults
   --system-mdm           (Requires sudo) Also install /etc/antigravity/admin_settings.json
   -h, --help             Show this help message
 EOF
@@ -669,23 +718,62 @@ EOF
 
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --shared-path)  SHARED_DIR="${2%/}"; shift 2 ;;
-    --bin-dir)      BIN_DIR="$2"; shift 2 ;;
-    --project)      PROJECT_ID="$2"; shift 2 ;;
-    --both)         INSTALL_COMPONENTS="both"; shift ;;
-    --gui-only)     INSTALL_COMPONENTS="gui"; shift ;;
-    --cli-only)     INSTALL_COMPONENTS="cli"; shift ;;
-    --skip-login)   SKIP_LOGIN="1"; shift ;;
+    --shared-path)     SHARED_DIR="${2%/}"; shift 2 ;;
+    --bin-dir)         BIN_DIR="$2"; shift 2 ;;
+    --project)         PROJECT_ID="$2"; shift 2 ;;
+    --both)            INSTALL_COMPONENTS="both"; shift ;;
+    --gui-only)        INSTALL_COMPONENTS="gui"; shift ;;
+    --cli-only)        INSTALL_COMPONENTS="cli"; shift ;;
+    --skip-login)      SKIP_LOGIN="1"; shift ;;
     --force-config|--force) FORCE_CONFIG="1"; shift ;;
-    --gui)          LAUNCH_MODE="gui"; shift ;;
-    --cli)          LAUNCH_MODE="cli"; shift ;;
-    --no-launch)    LAUNCH_MODE="none"; shift ;;
-    --system-mdm)   SYSTEM_MDM="1"; shift ;;
-    -h|--help)      show_help; exit 0 ;;
-    --)             shift; APP_ARGS+=("$@"); break ;;
-    *)              echo "[ERROR] Unknown flag: $1" >&2; exit 1 ;;
+    --gui)             LAUNCH_MODE="gui"; shift ;;
+    --cli)             LAUNCH_MODE="cli"; shift ;;
+    --no-launch)       LAUNCH_MODE="none"; shift ;;
+    --use-proxy)       USE_SHELL_PROXY="1"; shift ;;
+    --http-proxy)      HTTP_PROXY_CFG="$2"; shift 2 ;;
+    --https-proxy)     HTTPS_PROXY_CFG="$2"; shift 2 ;;
+    --no-proxy)        NO_PROXY_CFG="$2"; shift 2 ;;
+    --no-proxy-config) DISABLE_PROXY_CFG="1"; shift ;;
+    --system-mdm)      SYSTEM_MDM="1"; shift ;;
+    -h|--help)         show_help; exit 0 ;;
+    --)                shift; APP_ARGS+=("$@"); break ;;
+    *)                 echo "[ERROR] Unknown flag: $1" >&2; exit 1 ;;
   esac
 done
+
+# Resolve optional proxy settings (never hardcoded; only applied if configured via flags/env)
+if [ "$DISABLE_PROXY_CFG" = "1" ]; then
+  HTTP_PROXY_CFG=""
+  HTTPS_PROXY_CFG=""
+  NO_PROXY_CFG=""
+else
+  if [ "$USE_SHELL_PROXY" = "1" ]; then
+    [ -z "$HTTP_PROXY_CFG" ]  && HTTP_PROXY_CFG="${http_proxy:-${HTTP_PROXY:-}}"
+    [ -z "$HTTPS_PROXY_CFG" ] && HTTPS_PROXY_CFG="${https_proxy:-${HTTPS_PROXY:-}}"
+    [ -z "$NO_PROXY_CFG" ]    && NO_PROXY_CFG="${no_proxy:-${NO_PROXY:-}}"
+  fi
+  if [ -n "$HTTP_PROXY_CFG" ] && [ -z "$HTTPS_PROXY_CFG" ]; then
+    HTTPS_PROXY_CFG="$HTTP_PROXY_CFG"
+  fi
+  if [ -n "$HTTPS_PROXY_CFG" ] && [ -z "$HTTP_PROXY_CFG" ]; then
+    HTTP_PROXY_CFG="$HTTPS_PROXY_CFG"
+  fi
+  if [ -n "$HTTP_PROXY_CFG" ] || [ -n "$HTTPS_PROXY_CFG" ]; then
+    for loopback in "127.0.0.1" "localhost" "::1"; do
+      case ",${NO_PROXY_CFG}," in
+        *",${loopback},"*) ;;
+        *) NO_PROXY_CFG="${NO_PROXY_CFG:+${NO_PROXY_CFG},}${loopback}" ;;
+      esac
+    done
+    export http_proxy="$HTTP_PROXY_CFG"
+    export https_proxy="$HTTPS_PROXY_CFG"
+    export HTTP_PROXY="$HTTP_PROXY_CFG"
+    export HTTPS_PROXY="$HTTPS_PROXY_CFG"
+    export no_proxy="$NO_PROXY_CFG"
+    export NO_PROXY="$NO_PROXY_CFG"
+    echo "[INFO] Corporate proxy enabled for this session (no_proxy includes 127.0.0.1,localhost,::1)."
+  fi
+fi
 
 # Auto-resolve actual shared binary root (handles flat unzip OR nested bundle subdir OR running from SHARED_DIR)
 has_bundle_bins() {
@@ -862,6 +950,14 @@ for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
         printf 'export GOOGLE_CLOUD_QUOTA_PROJECT="${GOOGLE_CLOUD_QUOTA_PROJECT:-%s}"\n' "$PROJECT_ID"
       fi
       echo 'export CLOUDSDK_AUTH_LOGIN_CONFIG_FILE="${CLOUDSDK_AUTH_LOGIN_CONFIG_FILE:-$HOME/.config/antigravity/wif-login-config.json}"'
+      if [ -n "$HTTP_PROXY_CFG" ] || [ -n "$HTTPS_PROXY_CFG" ]; then
+        printf 'export http_proxy="${http_proxy:-%s}"\n' "$HTTP_PROXY_CFG"
+        printf 'export https_proxy="${https_proxy:-%s}"\n' "$HTTPS_PROXY_CFG"
+        printf 'export HTTP_PROXY="${HTTP_PROXY:-%s}"\n' "$HTTP_PROXY_CFG"
+        printf 'export HTTPS_PROXY="${HTTPS_PROXY:-%s}"\n' "$HTTPS_PROXY_CFG"
+        printf 'export no_proxy="${no_proxy:-%s}"\n' "$NO_PROXY_CFG"
+        printf 'export NO_PROXY="${NO_PROXY:-%s}"\n' "$NO_PROXY_CFG"
+      fi
       echo "# <<< google-antigravity-bundle <<<"
     } >> "$rc"
     echo "[INFO] Updated shell profile: $rc"
@@ -883,6 +979,14 @@ for cshrc in "$HOME/.tcshrc" "$HOME/.cshrc"; do
         printf 'setenv GOOGLE_CLOUD_QUOTA_PROJECT "%s"\n' "$PROJECT_ID"
       fi
       echo 'setenv CLOUDSDK_AUTH_LOGIN_CONFIG_FILE "$HOME/.config/antigravity/wif-login-config.json"'
+      if [ -n "$HTTP_PROXY_CFG" ] || [ -n "$HTTPS_PROXY_CFG" ]; then
+        printf 'setenv http_proxy "%s"\n' "$HTTP_PROXY_CFG"
+        printf 'setenv https_proxy "%s"\n' "$HTTPS_PROXY_CFG"
+        printf 'setenv HTTP_PROXY "%s"\n' "$HTTP_PROXY_CFG"
+        printf 'setenv HTTPS_PROXY "%s"\n' "$HTTPS_PROXY_CFG"
+        printf 'setenv no_proxy "%s"\n' "$NO_PROXY_CFG"
+        printf 'setenv NO_PROXY "%s"\n' "$NO_PROXY_CFG"
+      fi
       echo "# <<< google-antigravity-bundle <<<"
     } >> "$cshrc"
     echo "[INFO] Updated tcsh/csh profile: $cshrc"
@@ -902,6 +1006,14 @@ if [ "$SKIP_LOGIN" != "1" ]; then
 
   if [ -z "$PROJECT_ID" ] && [ -t 0 ]; then
     read -rp "Enter your target Google Cloud Project ID (optional, press Enter to skip): " PROJECT_ID
+  fi
+
+  if [ -n "${http_proxy:-${https_proxy:-${HTTP_PROXY:-${HTTPS_PROXY:-}}}}" ]; then
+    if pgrep -x firefox >/dev/null 2>&1 || pgrep -x firefox-bin >/dev/null 2>&1; then
+      echo "[WARN] Firefox is already running. If browser sign-in fails with PR_CONNECT_RESET_ERROR,"
+      echo "       close all existing Firefox windows first so Firefox inherits your proxy env vars"
+      echo "       (or set Firefox Settings -> Network Settings -> Use system proxy settings)."
+    fi
   fi
 
   echo "[INFO] Starting Workforce Identity Federation browser sign-in ($DEFAULT_WIF_PROVIDER)..."

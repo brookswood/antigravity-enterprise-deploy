@@ -32,14 +32,22 @@ Produces **portable `.zip` installer bundles by default** (`bin/agy-bin` + pre-s
 1. **Pre-Seeding WIF & Locking Enterprise Login (`authControls` vs. User-Level Seeds):**
    - **Zero-`sudo` user-level seed:** `agy.sh` seeds `~/.gemini/antigravity-cli/cache/onboarding.json` (`{"previousAuthMethod": "wif"}`), `~/.gemini/antigravity-cli/antigravity-oauth-token` (`saved_wif_provider`), and `~/.gemini/jetski-standalone-oauth-token` (`saved_wif_provider`) only if absent so active tokens are never overwritten.
    - **Optional 1-time IT `/etc/antigravity/admin_settings.json` (`sudo ./agy.sh --system-mdm`):** Plain JSON file (`0644`, `root:root` — **no CA signing or MDM software required**). Supports `authControls` (`disableConsumerLogin: true`, `wifProvider`, `licenseType: "enterprise"|"paygo"`, and `gcpProjectId` + `gcpLocation: "global"|"us"|"eu"`). Locking `authControls` blocks personal Gmail sign-in, locks SSO/ADC to the WIF provider, and auto-binds the user's **Gemini Enterprise** subscription (even under `gcloud` ADC mode) with zero PayGo fallback.
-   - **Fail-closed guardrails:** `admin_settings.json` enforces `additionalProperties: false`; must be world-readable `0644` (a `0600` root-only file blocks all sign-ins); `gcpProjectId` and `gcpLocation` must always be paired together with `licenseType`; and for Gemini Enterprise users, runtime controls like `pluginControls` are managed in Google Cloud Console (ignored in local `admin_settings.json`).
-2. **Exact `agy` User Settings Path (`~/.gemini/antigravity-cli/settings.json`):**
+   - **Fail-closed guardrails:** `admin_settings.json` enforces `additionalProperties: false`; must be world-readable `0644` (a `0600` root-only file blocks all sign-ins); `gcpProjectId` and `gcpLocation` must always be paired together with `licenseType`; `gcpLocation` must match the exact subscription region (`"us"`, `"eu"`, or `"global"` — a mismatch prevents auto-binding); and for Gemini Enterprise users, runtime controls like `pluginControls` are managed in Google Cloud Console (ignored in local `admin_settings.json`). Without `/etc/antigravity/admin_settings.json` (zero-`sudo` mode), users click **Gemini Enterprise -> Next** once on first login and Antigravity persists the selection locally thereafter.
+2. **Optional Corporate Proxy Support (Never Hardcoded) & Firefox Reuse Trap:**
+   - Pass `--use-proxy` (auto-captures the current shell's `http_proxy`/`https_proxy`/`no_proxy`) or explicit `--http-proxy <URL>`, `--https-proxy <URL>`, `--no-proxy <LIST>` to `build-bundle.sh` or `agy.sh` (or `--no-proxy-config` to opt out). No proxy URLs are ever hardcoded in scripts or templates.
+   - Antigravity and `gcloud` honor standard `http_proxy`/`https_proxy`/`HTTP_PROXY`/`HTTPS_PROXY`/`no_proxy`/`NO_PROXY` env vars automatically (no LLM gateway required). Always include `127.0.0.1,localhost,::1` in `no_proxy` (auto-enforced by `build-bundle.sh` and `agy.sh`) so the local OAuth callback and Electron <-> language server bridge stay local.
+   - **Firefox caveat:** If Firefox is already running on a VNC/VDI desktop without proxy env vars set, launching Antigravity from a proxy-configured shell reuses the old Firefox process and fails with `PR_CONNECT_RESET_ERROR` on `auth.cloud.google`. Close existing Firefox windows first (or configure Firefox **Settings -> Network Settings -> Use system proxy settings**).
+3. **Defense-in-Depth Consumer Endpoint Denylist (Corporate Proxy / Firewall):**
+   - Alongside `admin_settings.json` (`disableConsumerLogin: true`), block these 4 consumer endpoints at the corporate proxy/firewall for full enforcement against personal accounts: `daily-cloudcode-pa.googleapis.com`, `aicode.googleapis.com`, `generativelanguage.googleapis.com`, and `play.googleapis.com`.
+4. **NFS `$HOME` Disk Quota Gotcha (`Unknown system error -122, close`):**
+   - On Linux VMs with NFS-mounted `$HOME` directories, Linux `errno 122` (`EDQUOT`, disk quota exceeded) can surface on `close(2)` when Electron flushes `~/.config/Antigravity/` at shutdown, triggering an uncaught main-process dialog. Check `quota -s` and `du -sh ~/.config/Antigravity ~/.gemini` to verify free home quota.
+5. **Exact `agy` User Settings Path (`~/.gemini/antigravity-cli/settings.json`):**
    `agy` reads CLI preferences from `~/.gemini/antigravity-cli/settings.json` (`0600`), **not** bare `~/.gemini/settings.json`.
-3. **`AGY_CLI_DISABLE_AUTO_UPDATE` Requires Literal Lowercase `"true"`:**
+6. **`AGY_CLI_DISABLE_AUTO_UPDATE` Requires Literal Lowercase `"true"`:**
    Export `AGY_CLI_DISABLE_AUTO_UPDATE="true"` (literal lowercase `"true"` — `"1"` does **not** disable self-update checks).
-4. **Optional `/etc/antigravity/admin_settings.json` (`sudo ./agy.sh --system-mdm`):**
+7. **Optional `/etc/antigravity/admin_settings.json` (`sudo ./agy.sh --system-mdm`):**
    `build-bundle.sh` always includes a schema-compliant `configs/admin_settings.json` (with `authControls`, `featureControls.remoteControlEnabled: false`, and `browserControls.javascriptExecutionPolicy: "request_review"`, leaving `agentControls` uncapped so Turbo mode remains available). Regular `./agy.sh` never requires `sudo`; IT can optionally run `sudo <shared>/agy.sh --system-mdm` once per VM to enforce pre-login WIF + Gemini Enterprise seat auto-binding.
-5. **Non-Interactive SSH Safety:**
+8. **Non-Interactive SSH Safety:**
    Non-login SSH commands (`ssh host agy ...`) skip `~/.bashrc` and `/etc/profile.d/*.sh`. Both `build-bundle.sh` and `build-rpm.sh` install a lightweight `agy` wrapper that idempotently seeds missing `0600` user files right before `exec`.
 
 ## Configuration & Pre-Seed File Map
@@ -60,11 +68,20 @@ Produces **portable `.zip` installer bundles by default** (`bin/agy-bin` + pre-s
    # Auto-harvests local WIF provider, project, non-secret settings, CLI, GUI & gcloud (strips all tokens/secrets)
    ./scripts/build-bundle.sh --shared-path /vols/tools/antigravity
 
+   # Optional: capture corporate proxy settings (never hardcoded) and exact subscription region (global|us|eu)
+   ./scripts/build-bundle.sh \
+     --shared-path /vols/tools/antigravity \
+     --gcp-location us \
+     --http-proxy http://proxy.corp.example.com:3128 \
+     --no-proxy "*.corp.example.com,example.okta.com"
+   # (Or pass --use-proxy to inherit your current shell's http_proxy/https_proxy/no_proxy)
+
    # Deployment:
    #   1) Team lead unzips the .zip once into /vols/tools/antigravity (binaries stay remote/shared)
-   #   2) Each dev runs /vols/tools/antigravity/agy.sh (no sudo, zero external downloads except WIF SSO):
+   #   2) Each dev runs /vols/tools/antigravity/agy.sh (no sudo, zero external downloads except WIF SSO;
+   #      users can also pass --http-proxy / --no-proxy / --use-proxy / --no-proxy-config at install time):
    #      symlinks ~/.local/bin/{agy,antigravity,gcloud} -> /vols/tools/antigravity/...,
-   #      seeds local ~/.gemini configs, updates bash/zsh/tcsh PATH, and runs WIF SSO!
+   #      seeds local ~/.gemini configs, updates bash/zsh/tcsh PATH (+ optional proxy), and runs WIF SSO!
    ```
 2. **Ping Identity (`PingFederate` / `PingOne`) & Okta Workforce Pool Setup:**
    Read the [Ping Identity and Okta WIF authentication guide](references/wif-authentication.md) for side-by-side SAML 2.0 & OIDC Workforce Pool setup, Cloud IAM `principalSet` bindings, firewall allowlists, and the optional `gcloud` ADC alternative ([WIF login config example](assets/configs/wif-login-config.example.json) and [desktop ADC config template](assets/configs/user_app_config.json)).

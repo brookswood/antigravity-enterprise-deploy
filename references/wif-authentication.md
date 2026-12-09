@@ -226,13 +226,27 @@ GCP_QUOTA_PROJECT="$GCP_PROJECT_ID" \
 ./scripts/build-bundle.sh
 ```
 
-### 5.3 Outbound `TCP 443` Firewall Allowlist (Ping Identity & Okta)
+### 5.3 Outbound `TCP 443` Firewall Allowlist & Consumer Denylist (Ping Identity & Okta)
 
+**Minimal wildcard-free enterprise allowlist:**
 - **IdP SSO Host(s):**
   - **Ping Identity:** `{pingfederate_host}`, `auth.pingone.com` *(or `.eu` / `.ca` / `.asia`)*, `*.pingidentity.com` / `*.forgeblocks.com` (PingOne AIC)
   - **Okta:** `{org}.okta.com` *(or `{org}.oktapreview.com` / custom domain)*
-- **Google WIF & STS:** `auth.cloud.google`, `sts.googleapis.com`, `oauth2.googleapis.com`, `iamcredentials.googleapis.com`, `www.googleapis.com`
-- **Antigravity & Cloud AI:** `antigravity.google`, `businessaicode.googleapis.com`, `cloudcode-pa.googleapis.com`, `aiplatform.googleapis.com`, `discoveryengine.googleapis.com`
+- **Google WIF & STS:** `auth.cloud.google`, `accounts.google.com`, `sts.googleapis.com`, `oauth2.googleapis.com`, `iam.googleapis.com`, `iamcredentials.googleapis.com`, `cloudresourcemanager.googleapis.com`, `serviceusage.googleapis.com`, `www.googleapis.com`, `ssl.gstatic.com`, `www.gstatic.com`, `fonts.gstatic.com`, `lh3.googleusercontent.com`
+- **Antigravity & Cloud AI:** `antigravity.google`, `antigravity.google.com`, `antigravity.static.usercontent.goog`, `antigravity-unleash.goog`, `businessaicode.googleapis.com`, `businessaicode.us.rep.googleapis.com`, `cloudaicompanion.googleapis.com`, `cloudcode-pa.googleapis.com`, `aiplatform.googleapis.com`, `us-aiplatform.googleapis.com`, `aiplatform.us.rep.googleapis.com`, `discoveryengine.googleapis.com`, `us-discoveryengine.googleapis.com`, `sdk.cloud.google`, `storage.googleapis.com`
+
+**Defense-in-depth consumer endpoint denylist (block at corporate proxy/firewall alongside `admin_settings.json`):**
+- `daily-cloudcode-pa.googleapis.com`
+- `aicode.googleapis.com`
+- `generativelanguage.googleapis.com`
+- `play.googleapis.com`
+
+### 5.4 Corporate Forward Proxy Configuration (Optional, Never Hardcoded)
+
+Antigravity and `gcloud` honor standard `http_proxy`, `https_proxy`, `HTTP_PROXY`, `HTTPS_PROXY`, `no_proxy`, and `NO_PROXY` environment variables directly (no LLM gateway required).
+
+- Pass `--use-proxy` or `--http-proxy <URL>` / `--https-proxy <URL>` / `--no-proxy <LIST>` to `scripts/build-bundle.sh` or `agy.sh` to export and persist proxy settings into `bash`/`zsh`/`tcsh`/`csh` profiles without hardcoding any proxy URLs in the repository.
+- Always include `127.0.0.1,localhost,::1` in `no_proxy` / `NO_PROXY` (auto-enforced by `build-bundle.sh` and `agy.sh`) so localhost OAuth callbacks and Electron ↔ language server traffic bypass the proxy.
 
 ---
 
@@ -244,3 +258,5 @@ GCP_QUOTA_PROJECT="$GCP_PROJECT_ID" \
 | PingFederate OIDC `Issuer mismatch` | Ensure `--issuer-uri` matches the exact `iss` string in `https://{pingfederate_host}/.well-known/openid-configuration` (PingFederate often includes or omits a trailing `/` depending on Virtual Server ID settings). |
 | Ping SAML `groups` claim empty (`PERMISSION_DENIED`) | In PingFederate, if LDAP `memberOf` sends full DNs (`CN=antigravity-developers,OU=...`), either apply an OGNL expression extracting the `CN` or match the full attribute value in your `$PRINCIPAL_SET` group binding. |
 | `ADC authentication failed` when `AGY_ADC_AUTH="true"` | Run `gcloud auth application-default login` (note: `gcloud auth login` without `application-default` does **not** create `~/.config/gcloud/application_default_credentials.json`). |
+| `PR_CONNECT_RESET_ERROR` or `SSL_ERROR_SYSCALL` on `auth.cloud.google` | Verify corporate proxy env vars are exported in the shell (`env \| grep -i proxy`) and `auth.cloud.google` is on the proxy allowlist. If Firefox was already open before setting proxy env vars, close all Firefox windows first so Antigravity launches a fresh browser inheriting the proxy (or set Firefox **Settings → Network Settings → Use system proxy settings**). |
+| `Unknown system error -122, close` when closing Antigravity Desktop on Linux | Linux `errno 122` is `EDQUOT` (*Disk quota exceeded*) returned by NFS on `close(2)` when flushing `~/.config/Antigravity/`. Run `quota -s` and `du -sh ~/.config/Antigravity ~/.gemini` and free space in `$HOME`. |

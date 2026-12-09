@@ -35,6 +35,15 @@ npx skills add brookswood/antigravity-enterprise-deploy
 #    <SHARED_PATH>/agy.sh (zero sudo, zero external downloads — only WIF SSO; binaries stay shared via symlinks)
 ./scripts/build-bundle.sh --shared-path /vols/tools/antigravity
 
+# 1b. Optional: include corporate proxy settings (never hardcoded) and exact subscription region (global|us|eu)
+./scripts/build-bundle.sh \
+  --shared-path /vols/tools/antigravity \
+  --gcp-location us \
+  --http-proxy http://proxy.corp.example.com:3128 \
+  --no-proxy "*.corp.example.com,example.okta.com"
+# Or pass --use-proxy to inherit your current shell's http_proxy/https_proxy/no_proxy.
+# End users can also pass --http-proxy / --no-proxy / --use-proxy / --no-proxy-config to agy.sh.
+
 # 2. Universal zero-sudo, zero-gcloud native WIF launcher (binds Gemini Enterprise subscription automatically)
 ./scripts/agy-wif.sh \
   --pool-id example-workforce-pool \
