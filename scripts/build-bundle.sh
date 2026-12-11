@@ -307,6 +307,14 @@ with open(os.path.join(out_dir, "wif-provider-seed.json"), "w", encoding="utf-8"
   json.dump({"saved_wif_provider": provider}, f, indent=2)
   f.write("\n")
 
+# 1b2. Desktop Hub client_storage.json seed (pre-opens Enterprise SSO with WIF provider pre-filled, zero sudo!)
+with open(os.path.join(out_dir, "client-storage-seed.json"), "w", encoding="utf-8") as f:
+  json.dump({
+      "agy.onboarding.lastLoginStrategy": "wif",
+      "agy.onboarding.lastWifProvider": provider,
+  }, f, indent=2)
+  f.write("\n")
+
 # 1c. CLI onboarding seed
 with open(os.path.join(out_dir, "onboarding.json"), "w", encoding="utf-8") as f:
   json.dump({"previousAuthMethod": "wif"}, f, indent=2)
@@ -915,6 +923,7 @@ seed_if_absent() {
 # 2. Seed per-user local configuration files under $HOME (zero binaries copied locally)
 mkdir -p -m 0700 \
   "$HOME/.gemini" \
+  "$HOME/.gemini/antigravity" \
   "$HOME/.gemini/config" \
   "$HOME/.gemini/antigravity-cli" \
   "$HOME/.gemini/antigravity-cli/cache" \
@@ -933,6 +942,37 @@ seed_if_absent "$CFG_SOURCE_DIR/wif-provider-seed.json" "$HOME/.gemini/antigravi
 seed_if_absent "$CFG_SOURCE_DIR/wif-provider-seed.json" "$HOME/.gemini/jetski-standalone-oauth-token"
 
 PY="$(resolve_python)"
+
+# Merge Desktop Hub client_storage.json so Enterprise SSO opens with WIF provider pre-filled (zero sudo, preserves existing keys)
+if [ -f "$CFG_SOURCE_DIR/client-storage-seed.json" ]; then
+  "$PY" - "$CFG_SOURCE_DIR/client-storage-seed.json" "$HOME/.gemini/antigravity/client_storage.json" << 'EOF_CLIENT_STORAGE'
+import json, os, sys
+seed_path, dst_path = sys.argv[1], sys.argv[2]
+with open(seed_path, "r", encoding="utf-8") as f:
+  seed = json.load(f)
+existing = {}
+if os.path.isfile(dst_path):
+  try:
+    with open(dst_path, "r", encoding="utf-8") as f:
+      data = json.load(f)
+    if isinstance(data, dict):
+      existing = data
+  except (OSError, ValueError):
+    pass
+changed = False
+for k, v in seed.items():
+  if not existing.get(k):
+    existing[k] = v
+    changed = True
+if changed or not os.path.isfile(dst_path):
+  os.makedirs(os.path.dirname(dst_path), mode=0o700, exist_ok=True)
+  with open(dst_path, "w", encoding="utf-8") as f:
+    json.dump(existing, f, indent=2)
+    f.write("\n")
+  os.chmod(dst_path, 0o600)
+EOF_CLIENT_STORAGE
+  echo "[INFO] Pre-seeded Desktop SSO WIF provider in $HOME/.gemini/antigravity/client_storage.json"
+fi
 
 # 3. Update shell profiles (bash, zsh, AND tcsh/csh)
 for rc in "$HOME/.bashrc" "$HOME/.zshrc"; do
