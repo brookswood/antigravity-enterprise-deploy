@@ -307,11 +307,13 @@ with open(os.path.join(out_dir, "wif-provider-seed.json"), "w", encoding="utf-8"
   json.dump({"saved_wif_provider": provider}, f, indent=2)
   f.write("\n")
 
-# 1b2. Desktop Hub client_storage.json seed (pre-opens Enterprise SSO with WIF provider pre-filled, zero sudo!)
+# 1b2. Desktop Hub app_storage.json / client_storage.json seed (pre-opens Enterprise SSO with WIF provider pre-filled, zero sudo!)
 with open(os.path.join(out_dir, "client-storage-seed.json"), "w", encoding="utf-8") as f:
   json.dump({
       "agy.onboarding.lastLoginStrategy": "wif",
       "agy.onboarding.lastWifProvider": provider,
+      "jetski.onboarding.lastLoginStrategy": "wif",
+      "jetski.onboarding.lastWifProvider": provider,
   }, f, indent=2)
   f.write("\n")
 
@@ -943,9 +945,10 @@ seed_if_absent "$CFG_SOURCE_DIR/wif-provider-seed.json" "$HOME/.gemini/jetski-st
 
 PY="$(resolve_python)"
 
-# Merge Desktop Hub client_storage.json so Enterprise SSO opens with WIF provider pre-filled (zero sudo, preserves existing keys)
+# Merge Desktop Hub app_storage.json (Electron nativeStorage) + client_storage.json so Enterprise SSO opens with WIF provider pre-filled (zero sudo, preserves existing keys)
 if [ -f "$CFG_SOURCE_DIR/client-storage-seed.json" ]; then
-  "$PY" - "$CFG_SOURCE_DIR/client-storage-seed.json" "$HOME/.gemini/antigravity/client_storage.json" << 'EOF_CLIENT_STORAGE'
+  for storage_dst in "$HOME/.config/Antigravity/app_storage.json" "$HOME/.gemini/antigravity/client_storage.json"; do
+    "$PY" - "$CFG_SOURCE_DIR/client-storage-seed.json" "$storage_dst" << 'EOF_CLIENT_STORAGE'
 import json, os, sys
 seed_path, dst_path = sys.argv[1], sys.argv[2]
 with open(seed_path, "r", encoding="utf-8") as f:
@@ -971,7 +974,8 @@ if changed or not os.path.isfile(dst_path):
     f.write("\n")
   os.chmod(dst_path, 0o600)
 EOF_CLIENT_STORAGE
-  echo "[INFO] Pre-seeded Desktop SSO WIF provider in $HOME/.gemini/antigravity/client_storage.json"
+    echo "[INFO] Pre-seeded Desktop SSO WIF provider in $storage_dst"
+  done
 fi
 
 # 3. Update shell profiles (bash, zsh, AND tcsh/csh)
